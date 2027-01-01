@@ -4,7 +4,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ============================================
-echo   ComicVault v1.2.3 - Windows Desktop
+echo   ComicVault v1.2.4 - Windows Desktop
 echo ============================================
 
 where python >nul 2>nul
@@ -42,7 +42,7 @@ if not exist "venv\Scripts\python.exe" (
     )
 )
 
-echo Starting ComicVault v1.2.3 server on http://127.0.0.1:8765 ...
+echo Starting ComicVault v1.2.4 server on http://127.0.0.1:8765 ...
 start "" "http://127.0.0.1:8765"
 venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8765
 pause

@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ComicVault v1.2.3</title>
+  <title>ComicVault v1.2.4</title>
   <link rel="manifest" href="/manifest.json" />
-  <link rel="stylesheet" href="/styles.css?v=1.2.3" />
+  <link rel="stylesheet" href="/styles.css?v=1.2.4" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">CV</span>
-      <h1>ComicVault <span class="version-badge">v1.2.3</span></h1>
+      <h1>ComicVault <span class="version-badge">v1.2.4</span></h1>
     </div>
     <nav class="tabs" id="mainTabs">
       <button class="tab-btn active" data-tab="queue">批次下載</button>
@@ -79,8 +79,11 @@
               <summary style="cursor:pointer;font-weight:600;font-size:13px;">🧩 頁數範本展開（手動指定頁數範圍保底工具）</summary>
               <div style="margin-top:10px;">
                 <div class="form-group" style="margin-bottom:8px;">
-                  <label>含 <code>{page}</code> 佔位符的網址範本</label>
-                  <input type="text" id="templateUrlInput" placeholder="例如：https://example.com/D/{page}?id=709944" />
+                  <label>含 <code>{page}</code> 佔位符的網址範本（反白頁碼數字後按右側按鈕即可一鍵替換）</label>
+                  <div class="input-group" style="margin-top:4px;">
+                    <input type="text" id="templateUrlInput" placeholder="例如：https://example.com/D/{page}?id=709944" />
+                    <button type="button" id="insertPagePlaceholderBtn" class="btn btn-primary btn-sm" onmousedown="event.preventDefault()" title="將反白選取的文字替換為 {page}，或在游標處插入">選取處 → {page}</button>
+                  </div>
                 </div>
                 <div class="form-row" style="margin-top:0;">
                   <div class="form-group" style="margin-bottom:8px;">
@@ -319,6 +322,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=1.2.3"></script>
+  <script src="/app.js?v=1.2.4"></script>
 </body>
 </html>

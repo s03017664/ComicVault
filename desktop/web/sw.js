@@ -1,5 +1,5 @@
-const CACHE_NAME = 'comicvault-v1.2.3';
-const ASSETS = ['/', '/index.html', '/styles.css?v=1.2.3', '/app.js?v=1.2.3', '/manifest.json'];
+const CACHE_NAME = 'comicvault-v1.2.4';
+const ASSETS = ['/', '/index.html', '/styles.css?v=1.2.4', '/app.js?v=1.2.4', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

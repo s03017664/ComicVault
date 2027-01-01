@@ -23,7 +23,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -152,7 +154,7 @@ private fun QueuePane(
     var combinedPdfName by remember { mutableStateOf("ComicVault_Batch_Combined") }
     var deleteTemp by remember(settings.deleteTempAfterPdf) { mutableStateOf(settings.deleteTempAfterPdf) }
     var showTemplateExpander by remember { mutableStateOf(false) }
-    var templateUrl by remember { mutableStateOf("") }
+    var templateUrl by remember { mutableStateOf(TextFieldValue("")) }
     var templateStart by remember { mutableStateOf("1") }
     var templateEnd by remember { mutableStateOf("13") }
 
@@ -243,6 +245,31 @@ private fun QueuePane(
                         )
                     }
                     if (showTemplateExpander) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "反白頁碼後點擊右側按鈕替換：",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                            )
+                            FilledTonalButton(
+                                onClick = {
+                                    val txt = templateUrl.text
+                                    val minIdx = minOf(templateUrl.selection.start, templateUrl.selection.end).coerceIn(0, txt.length)
+                                    val maxIdx = maxOf(templateUrl.selection.start, templateUrl.selection.end).coerceIn(minIdx, txt.length)
+                                    val placeholder = "{page}"
+                                    val newText = txt.replaceRange(minIdx, maxIdx, placeholder)
+                                    val newCursor = minIdx + placeholder.length
+                                    templateUrl = TextFieldValue(text = newText, selection = TextRange(newCursor))
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("選取處 → {page}", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                         OutlinedTextField(
                             value = templateUrl,
                             onValueChange = { templateUrl = it },
@@ -271,7 +298,7 @@ private fun QueuePane(
                             onClick = {
                                 val s = templateStart.toIntOrNull() ?: 1
                                 val e = templateEnd.toIntOrNull() ?: s
-                                onEnqueueTemplate(templateUrl, s, e, skipPreview, outputMode)
+                                onEnqueueTemplate(templateUrl.text, s, e, skipPreview, outputMode)
                             },
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)

@@ -544,6 +544,37 @@ async function bindEvents() {
     $('urlInput').value = '';
   });
 
+  // Track selection on templateUrlInput and wire one-click "{page}" replacement button
+  const tplInput = $('templateUrlInput');
+  let lastTplSel = { start: 0, end: 0 };
+  const recordTplSelection = () => {
+    if (typeof tplInput.selectionStart === 'number') {
+      lastTplSel = { start: tplInput.selectionStart, end: tplInput.selectionEnd };
+    }
+  };
+  ['select', 'keyup', 'mouseup', 'input', 'click'].forEach((ev) => {
+    tplInput.addEventListener(ev, recordTplSelection);
+  });
+
+  $('insertPagePlaceholderBtn').addEventListener('click', () => {
+    const val = tplInput.value;
+    const hasFocus = document.activeElement === tplInput;
+    const start = hasFocus && typeof tplInput.selectionStart === 'number'
+      ? tplInput.selectionStart
+      : lastTplSel.start;
+    const end = hasFocus && typeof tplInput.selectionEnd === 'number'
+      ? tplInput.selectionEnd
+      : lastTplSel.end;
+    const s = Math.max(0, Math.min(start, val.length));
+    const e = Math.max(s, Math.min(end, val.length));
+    const placeholder = '{page}';
+    tplInput.value = val.slice(0, s) + placeholder + val.slice(e);
+    const nextPos = s + placeholder.length;
+    tplInput.focus();
+    tplInput.setSelectionRange(nextPos, nextPos);
+    lastTplSel = { start: nextPos, end: nextPos };
+  });
+
   $('enqueueTemplateBtn').addEventListener('click', async () => {
     const tpl = $('templateUrlInput').value.trim();
     const startPage = Number($('templateStartPage').value) || 1;
@@ -777,7 +808,7 @@ async function bindEvents() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ComicVault-v1.2.3-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ComicVault-v1.2.4-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     $('backupStatus').textContent = '已匯出備份檔案！';
   });

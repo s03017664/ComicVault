@@ -3,7 +3,7 @@ package com.s03017664.comicvault.data
 import kotlinx.serialization.Serializable
 
 const val APP_NAME = "ComicVault"
-const val APP_VERSION = "v1.2.3"
+const val APP_VERSION = "v1.2.4"
 const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
