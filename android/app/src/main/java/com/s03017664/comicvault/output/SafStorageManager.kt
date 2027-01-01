@@ -8,13 +8,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+data class SavedOutput(
+    val displaySummary: String,
+    val openableUriOrPath: String,
+    val fileSizeBytes: Long
+)
+
 class SafStorageManager(private val context: Context) {
 
     fun sanitizeName(raw: String, fallback: String = "ComicVault_Task"): String {
         val cleaned = raw.replace(Regex("""[<>:"/\\|?*\u0000-\u001F]"""), "_")
             .replace(Regex("""\s+"""), " ")
             .trim('.', ' ')
-        return cleaned.take(72).ifBlank { fallback }
+        return cleaned.take(80).ifBlank { fallback }
     }
 
     suspend fun saveImagesToDestination(
@@ -22,8 +28,10 @@ class SafStorageManager(private val context: Context) {
         title: String,
         safTreeUri: String,
         createSubfolder: Boolean
-    ): String = withContext(Dispatchers.IO) {
+    ): SavedOutput = withContext(Dispatchers.IO) {
         val folderName = sanitizeName(title)
+        val totalBytes = files.sumOf { it.length() }
+
         if (safTreeUri.isNotBlank()) {
             val tree = DocumentFile.fromTreeUri(context, Uri.parse(safTreeUri))
             if (tree != null && tree.canWrite()) {
@@ -40,11 +48,14 @@ class SafStorageManager(private val context: Context) {
                         file.inputStream().use { it.copyTo(out) }
                     }
                 }
-                return@withContext "SAF/${targetDir.name ?: folderName} (${files.size} 張)"
+                return@withContext SavedOutput(
+                    displaySummary = "SAF/${targetDir.name ?: folderName} (${files.size} 張)",
+                    openableUriOrPath = targetDir.uri.toString(),
+                    fileSizeBytes = totalBytes
+                )
             }
         }
 
-        // Fallback to app external Downloads/ComicVault folder if SAF not yet chosen
         val baseDir = File(
             context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
             "ComicVault"
@@ -53,15 +64,22 @@ class SafStorageManager(private val context: Context) {
         files.forEach { file ->
             file.copyTo(File(targetDir, file.name), overwrite = true)
         }
-        targetDir.absolutePath
+        SavedOutput(
+            displaySummary = targetDir.absolutePath,
+            openableUriOrPath = targetDir.absolutePath,
+            fileSizeBytes = totalBytes
+        )
     }
 
     suspend fun savePdfToDestination(
         pdfFile: File,
         title: String,
         safTreeUri: String
-    ): String = withContext(Dispatchers.IO) {
-        val pdfName = "${sanitizeName(title)}.pdf"
+    ): SavedOutput = withContext(Dispatchers.IO) {
+        val cleanBase = sanitizeName(title).removeSuffix(".pdf")
+        val pdfName = "$cleanBase.pdf"
+        val size = pdfFile.length()
+
         if (safTreeUri.isNotBlank()) {
             val tree = DocumentFile.fromTreeUri(context, Uri.parse(safTreeUri))
             if (tree != null && tree.canWrite()) {
@@ -71,17 +89,26 @@ class SafStorageManager(private val context: Context) {
                     context.contentResolver.openOutputStream(doc.uri)?.use { out ->
                         pdfFile.inputStream().use { it.copyTo(out) }
                     }
-                    return@withContext "SAF/$pdfName"
+                    return@withContext SavedOutput(
+                        displaySummary = "SAF/$pdfName",
+                        openableUriOrPath = doc.uri.toString(),
+                        fileSizeBytes = size
+                    )
                 }
             }
         }
+
         val baseDir = File(
             context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
             "ComicVault"
         ).apply { mkdirs() }
         val out = File(baseDir, pdfName)
         pdfFile.copyTo(out, overwrite = true)
-        out.absolutePath
+        SavedOutput(
+            displaySummary = out.absolutePath,
+            openableUriOrPath = out.absolutePath,
+            fileSizeBytes = out.length()
+        )
     }
 
     private fun mimeForFile(name: String): String = when {

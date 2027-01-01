@@ -3,7 +3,7 @@ package com.s03017664.comicvault.data
 import kotlinx.serialization.Serializable
 
 const val APP_NAME = "ComicVault"
-const val APP_VERSION = "v1.0.0"
+const val APP_VERSION = "v1.1.0"
 const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
@@ -11,6 +11,12 @@ const val DEFAULT_USER_AGENT =
 enum class OutputMode {
     FOLDER,
     PDF
+}
+
+@Serializable
+enum class PdfQualityMode {
+    LOSSLESS,
+    OPTIMIZED
 }
 
 @Serializable
@@ -24,6 +30,8 @@ enum class DarkModePref {
 data class AppSettings(
     val safTreeUri: String = "",
     val outputMode: OutputMode = OutputMode.FOLDER,
+    val pdfQualityMode: PdfQualityMode = PdfQualityMode.LOSSLESS,
+    val concurrency: Int = 3,
     val createSubfolder: Boolean = true,
     val deleteTempAfterPdf: Boolean = false,
     val maxPages: Int = 10,
@@ -45,6 +53,13 @@ data class ImageItem(
     val selected: Boolean = true
 )
 
+data class FailedImageItem(
+    val index: Int,
+    val url: String,
+    val referer: String,
+    val error: String
+)
+
 enum class TaskStatus {
     QUEUED,
     PARSING,
@@ -64,11 +79,13 @@ data class DownloadTask(
     val skipPreview: Boolean = false,
     val pagesCrawled: Int = 0,
     val images: List<ImageItem> = emptyList(),
+    val failedItems: List<FailedImageItem> = emptyList(),
     val progressCurrent: Int = 0,
     val progressTotal: Int = 0,
     val successCount: Int = 0,
     val failCount: Int = 0,
     val outputSummary: String = "",
+    val outputUri: String = "",
     val error: String = ""
 )
 
@@ -77,9 +94,20 @@ data class HistoryRecord(
     val url: String,
     val title: String,
     val imageCount: Int,
+    val pageCount: Int = 0,
+    val fileSizeBytes: Long = 0L,
     val outputSummary: String,
+    val outputUri: String = "",
     val outputMode: OutputMode,
     val downloadedAtEpochMs: Long = System.currentTimeMillis()
+)
+
+data class PdfToolboxItem(
+    val id: String,
+    val name: String,
+    val uriOrPath: String,
+    val pageCount: Int = 0,
+    val fileSizeBytes: Long = 0L
 )
 
 @Serializable

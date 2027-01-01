@@ -1,12 +1,18 @@
 package com.s03017664.comicvault
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LibraryBooks
 import androidx.compose.material.icons.filled.Login
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
@@ -16,32 +22,44 @@ import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.lifecycle.viewmodel.compose.viewModel
 import com.s03017664.comicvault.data.APP_NAME
 import com.s03017664.comicvault.data.APP_VERSION
 import com.s03017664.comicvault.ui.MainViewModel
 import com.s03017664.comicvault.ui.screens.HistoryScreen
 import com.s03017664.comicvault.ui.screens.LoginScreen
+import com.s03017664.comicvault.ui.screens.PdfToolboxScreen
 import com.s03017664.comicvault.ui.screens.QueueAndPreviewScreen
 import com.s03017664.comicvault.ui.screens.SettingsScreen
 import com.s03017664.comicvault.ui.theme.ComicVaultTheme
 
 private enum class NavTab(val label: String, val icon: ImageVector) {
-    QUEUE("批次下載", Icons.Default.Download),
-    LOGIN("登入管理", Icons.Default.Login),
-    HISTORY("歷史紀錄", Icons.Default.History),
-    SETTINGS("設定備份", Icons.Default.Settings)
+    QUEUE("下載", Icons.Default.Download),
+    TOOLBOX("PDF工具", Icons.Default.Build),
+    BOOKSHELF("書架", Icons.Default.LibraryBooks),
+    LOGIN("登入", Icons.Default.Login),
+    SETTINGS("設定", Icons.Default.Settings)
 }
 
 class MainActivity : ComponentActivity() {
 
+    private val vm: MainViewModel by viewModels()
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class, ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        handleIncomingIntent(intent)
+
         setContent {
             val windowSizeClass = calculateWindowSizeClass(this)
             val isExpanded = windowSizeClass.widthSizeClass >= WindowWidthSizeClass.Medium
-            val vm: MainViewModel = viewModel()
             val settings by vm.settings.collectAsState()
             val banner by vm.statusBanner.collectAsState()
             var currentTab by remember { mutableStateOf(NavTab.QUEUE) }
@@ -97,13 +115,31 @@ class MainActivity : ComponentActivity() {
                         Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                             when (currentTab) {
                                 NavTab.QUEUE -> QueueAndPreviewScreen(vm = vm, isExpandedScreen = isExpanded)
+                                NavTab.TOOLBOX -> PdfToolboxScreen(vm = vm)
+                                NavTab.BOOKSHELF -> HistoryScreen(
+                                    vm = vm,
+                                    onNavigateToToolbox = { currentTab = NavTab.TOOLBOX }
+                                )
                                 NavTab.LOGIN -> LoginScreen(vm = vm)
-                                NavTab.HISTORY -> HistoryScreen(vm = vm)
                                 NavTab.SETTINGS -> SettingsScreen(vm = vm)
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            if (!sharedText.isNullOrBlank()) {
+                vm.enqueueSharedText(sharedText)
             }
         }
     }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from .config import (
@@ -42,18 +43,26 @@ def add_history_record(
     image_count: int,
     output_path: str,
     output_mode: str,
+    page_count: int = 0,
+    file_size: int = 0,
 ) -> dict[str, Any]:
     records = load_history()
+    if file_size == 0 and output_path:
+        p = Path(output_path)
+        if p.exists() and p.is_file():
+            file_size = p.stat().st_size
+
     record = {
         "url": url,
         "title": title,
         "image_count": image_count,
+        "page_count": page_count or image_count,
+        "file_size": file_size,
         "output_path": output_path,
         "output_mode": output_mode,
         "downloaded_at": datetime.now(timezone.utc).isoformat(),
     }
-    # Move existing URL to top or append
-    records = [r for r in records if r.get("url") != url]
+    records = [r for r in records if r.get("url") != url or r.get("output_path") != output_path]
     records.insert(0, record)
     save_history(records[:2000])
     return record

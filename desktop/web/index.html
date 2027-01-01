@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ComicVault v1.0.0</title>
+  <title>ComicVault v1.1.0</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -11,12 +11,13 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">CV</span>
-      <h1>ComicVault <span class="version-badge">v1.0.0</span></h1>
+      <h1>ComicVault <span class="version-badge">v1.1.0</span></h1>
     </div>
     <nav class="tabs" id="mainTabs">
       <button class="tab-btn active" data-tab="queue">批次下載</button>
+      <button class="tab-btn" data-tab="toolbox">PDF 工具箱</button>
+      <button class="tab-btn" data-tab="bookshelf">歷史／書架</button>
       <button class="tab-btn" data-tab="login">登入管理</button>
-      <button class="tab-btn" data-tab="history">歷史紀錄</button>
       <button class="tab-btn" data-tab="settings">設定與備份</button>
     </nav>
     <div class="topbar-actions">
@@ -40,6 +41,10 @@
               <select id="quickOutputMode">
                 <option value="folder">輸出：儲存至資料夾</option>
                 <option value="pdf">輸出：合併為單一 PDF</option>
+              </select>
+              <select id="quickPdfQuality">
+                <option value="lossless">PDF 畫質：原圖無損</option>
+                <option value="optimized">PDF 畫質：閱讀最佳化 (85%)</option>
               </select>
             </div>
             <div class="actions-row">
@@ -80,6 +85,58 @@
       </div>
     </section>
 
+    <!-- TAB: PDF TOOLBOX -->
+    <section id="tab-toolbox" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>PDF 工具箱（自由排序合併 + 自動章節書籤）</h2>
+          <div class="actions-row" style="margin-top:0;">
+            <button id="pickPdfsBtn" class="btn btn-primary">＋ 選取本機 PDF</button>
+            <button id="clearToolboxBtn" class="btn btn-ghost">清空清單</button>
+          </div>
+        </div>
+        <p class="desc">可透過<strong>拖曳項目</strong>或點擊<strong>上移／下移</strong>自由決定合併順序（例如 B → C → D → A → E），合併時將自動以來源檔名建立章節書籤目錄。</p>
+
+        <div id="toolboxList" class="toolbox-list">
+          <p class="empty-hint">尚未加入任何 PDF。請點擊上方「選取本機 PDF」，或從「歷史／書架」直接勾選送入。</p>
+        </div>
+
+        <div class="toolbox-footer">
+          <div class="form-row">
+            <div class="form-group">
+              <label>合併後 PDF 檔名</label>
+              <input type="text" id="toolboxOutputName" placeholder="例如：合訂本_Vol01-05" value="ComicVault_Merged" />
+            </div>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="toolboxDeleteOriginals" />
+            <span>合併完成後自動刪除原本獨立 PDF（預設關閉，避免誤刪）</span>
+          </label>
+          <div class="actions-row">
+            <button id="mergePdfsBtn" class="btn btn-accent">一鍵無損合併為單一 PDF（含章節書籤）</button>
+            <span id="toolboxStatus" class="status-msg"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: BOOKSHELF & HISTORY -->
+    <section id="tab-bookshelf" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>已下載書架與歷史紀錄</h2>
+          <div class="actions-row" style="margin-top:0;">
+            <button id="sendSelectedToToolboxBtn" class="btn btn-primary btn-sm">將勾選 PDF 送入工具箱合併</button>
+            <button id="refreshBookshelfBtn" class="btn btn-sm">重新整理</button>
+            <button id="clearHistoryBtn" class="btn btn-ghost btn-sm">清空紀錄</button>
+          </div>
+        </div>
+        <div id="bookshelfGrid" class="bookshelf-grid">
+          <p class="empty-hint">尚無已下載項目。</p>
+        </div>
+      </div>
+    </section>
+
     <!-- TAB: LOGIN & SESSION -->
     <section id="tab-login" class="tab-panel">
       <div class="two-col">
@@ -114,24 +171,11 @@
       </div>
     </section>
 
-    <!-- TAB: HISTORY -->
-    <section id="tab-history" class="tab-panel">
-      <div class="card">
-        <div class="card-header">
-          <h2>下載歷史紀錄</h2>
-          <button id="clearHistoryBtn" class="btn btn-ghost btn-sm">清空紀錄</button>
-        </div>
-        <div id="historyList" class="history-list">
-          <p class="empty-hint">尚無下載紀錄。</p>
-        </div>
-      </div>
-    </section>
-
     <!-- TAB: SETTINGS & BACKUP -->
     <section id="tab-settings" class="tab-panel">
       <div class="two-col">
         <div class="card">
-          <h2>下載與解析設定</h2>
+          <h2>下載、併發與解析設定</h2>
           <div class="form-group">
             <label>輸出資料夾路徑</label>
             <div class="input-group">
@@ -146,6 +190,19 @@
                 <option value="folder">儲存至資料夾</option>
                 <option value="pdf">合併為單一 PDF</option>
               </select>
+            </div>
+            <div class="form-group">
+              <label>PDF 輸出畫質模式</label>
+              <select id="settingPdfQuality">
+                <option value="lossless">原圖無損模式</option>
+                <option value="optimized">閱讀最佳化模式（統一寬度 85% JPEG）</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>同時下載數（併發 1–6，預設 3）</label>
+              <input type="number" id="settingConcurrency" min="1" max="6" />
             </div>
             <div class="form-group">
               <label>最大自動翻頁數</label>

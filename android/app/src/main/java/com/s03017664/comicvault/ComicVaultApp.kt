@@ -6,6 +6,7 @@ import coil.ImageLoaderFactory
 import com.s03017664.comicvault.data.LocalStore
 import com.s03017664.comicvault.network.HeaderInterceptor
 import com.s03017664.comicvault.network.SessionCookieJar
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -19,6 +20,7 @@ class ComicVaultApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        PDFBoxResourceLoader.init(applicationContext)
         localStore = LocalStore(this)
         okHttpClient = OkHttpClient.Builder()
             .cookieJar(SessionCookieJar(localStore))

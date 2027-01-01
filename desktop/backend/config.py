@@ -5,12 +5,13 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 APP_NAME = "ComicVault"
-APP_VERSION = "v1.0.0"
+APP_VERSION = "v1.1.0"
 
 DESKTOP_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = DESKTOP_ROOT / "data"
 BROWSER_PROFILE_DIR = DATA_DIR / "browser_profile"
 DEFAULT_DOWNLOAD_DIR = DATA_DIR / "downloads"
+COVERS_DIR = DATA_DIR / "covers"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 HISTORY_FILE = DATA_DIR / "history.json"
 MANUAL_COOKIES_FILE = DATA_DIR / "manual_cookies.json"
@@ -25,6 +26,9 @@ DEFAULT_USER_AGENT = (
 class AppSettings(BaseModel):
     output_dir: str = Field(default_factory=lambda: str(DEFAULT_DOWNLOAD_DIR))
     output_mode: str = "folder"  # "folder" | "pdf"
+    pdf_quality_mode: str = "lossless"  # "lossless" | "optimized"
+    pdf_optimized_width: int = 1600
+    concurrency: int = Field(default=3, ge=1, le=6)
     create_subfolder: bool = True
     delete_temp_after_pdf: bool = False
     max_pages: int = 10
@@ -40,6 +44,7 @@ def ensure_data_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    COVERS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def load_settings() -> AppSettings:
@@ -57,6 +62,7 @@ def load_settings() -> AppSettings:
 
 def save_settings(settings: AppSettings) -> AppSettings:
     ensure_data_dirs()
+    settings.concurrency = max(1, min(6, int(settings.concurrency)))
     SETTINGS_FILE.write_text(
         settings.model_dump_json(indent=2),
         encoding="utf-8",

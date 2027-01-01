@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import re
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
+import httpx
 from playwright.async_api import async_playwright
 
 from ..config import BROWSER_PROFILE_DIR, DEFAULT_USER_AGENT
@@ -73,7 +74,6 @@ EXTRACT_IMAGES_JS = """
         });
     }
 
-    // Also inspect direct links wrapping images (common in gallery/manga sites)
     const links = Array.from(document.querySelectorAll('a[href]'));
     for (const a of links) {
         const href = a.href || '';
@@ -88,8 +88,14 @@ EXTRACT_IMAGES_JS = """
         }
     }
 
+    const authorMeta =
+        document.querySelector('meta[name="author"]')?.getAttribute('content') ||
+        document.querySelector('meta[property="article:author"]')?.getAttribute('content') ||
+        '';
+
     return {
-        title: document.title || '',
+        title: (document.title || '').trim(),
+        author: authorMeta.trim(),
         images: results
     };
 }
@@ -98,8 +104,80 @@ EXTRACT_IMAGES_JS = """
 PIXIV_ARTWORK_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)", re.IGNORECASE)
 
 
-async def _extract_pixiv_artwork(page: Any, illust_id: str, source_url: str) -> dict[str, Any]:
-    """Extracts all original-resolution pages from a Pixiv artwork via logged-in browser context."""
+async def _extract_pixiv_direct_api(
+    illust_id: str,
+    source_url: str,
+    user_agent: str,
+) -> dict[str, Any] | None:
+    """Fast-path Pixiv extraction directly via /ajax/illust/{id}/pages using synced Session Cookies."""
+    cookie_header = await session_manager.extract_cookies_for_url("https://www.pixiv.net/")
+    if not cookie_header:
+        return None
+
+    headers = {
+        "User-Agent": user_agent,
+        "Referer": source_url,
+        "Cookie": cookie_header,
+        "Accept": "application/json",
+    }
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+            r_detail, r_pages = await asyncio.gather(
+                client.get(f"https://www.pixiv.net/ajax/illust/{illust_id}", headers=headers),
+                client.get(f"https://www.pixiv.net/ajax/illust/{illust_id}/pages", headers=headers),
+            )
+            if r_pages.status_code != 200:
+                return None
+
+            pages_json = r_pages.json()
+            if pages_json.get("error"):
+                return None
+            pages_body = pages_json.get("body") or []
+            if not isinstance(pages_body, list) or not pages_body:
+                return None
+
+            title = f"pixiv_{illust_id}"
+            if r_detail.status_code == 200:
+                detail_body = (r_detail.json().get("body") or {})
+                if isinstance(detail_body, dict):
+                    illust_title = (detail_body.get("illustTitle") or "").strip()
+                    author_name = (detail_body.get("userName") or "").strip()
+                    parts = [p for p in [illust_id, author_name, illust_title] if p]
+                    if parts:
+                        title = "_".join(parts)
+
+            images: list[dict[str, Any]] = []
+            for idx, item in enumerate(pages_body, start=1):
+                urls = item.get("urls") or {}
+                orig = urls.get("original") or urls.get("regular") or urls.get("small")
+                if orig:
+                    images.append(
+                        {
+                            "url": orig,
+                            "width": int(item.get("width") or 0),
+                            "height": int(item.get("height") or 0),
+                            "alt": f"{title}_p{idx}",
+                            "source_page": source_url,
+                            "referer": "https://www.pixiv.net/",
+                        }
+                    )
+
+            if not images:
+                return None
+
+            return {
+                "title": title,
+                "pages_crawled": 1,
+                "images": images,
+                "cookie_header": cookie_header,
+            }
+    except Exception:
+        return None
+
+
+async def _extract_pixiv_artwork_browser(page: Any, illust_id: str, source_url: str) -> dict[str, Any]:
+    """Fallback Pixiv extractor via Playwright persistent browser context."""
     await page.goto(source_url, wait_until="domcontentloaded", timeout=45000)
 
     detail = await page.evaluate(
@@ -115,8 +193,12 @@ async def _extract_pixiv_artwork(page: Any, illust_id: str, source_url: str) -> 
 
     title = f"pixiv_{illust_id}"
     body = detail.get("detail", {}).get("body") or {}
-    if isinstance(body, dict) and body.get("illustTitle"):
-        title = f"{illust_id}_{body['illustTitle']}"
+    if isinstance(body, dict):
+        illust_title = (body.get("illustTitle") or "").strip()
+        author_name = (body.get("userName") or "").strip()
+        parts = [p for p in [illust_id, author_name, illust_title] if p]
+        if parts:
+            title = "_".join(parts)
 
     images: list[dict[str, Any]] = []
     pages_body = detail.get("pages", {}).get("body") or []
@@ -149,15 +231,35 @@ async def _cookies_to_header(context: Any, url: str) -> str:
     return "; ".join(f"{c['name']}={c['value']}" for c in cookies)
 
 
-async def _auto_scroll(page: Any, max_steps: int = 12) -> None:
+async def _auto_scroll_to_bottom(page: Any, max_steps: int = 30) -> None:
+    """Segmented auto-scroll to the very bottom so all lazy-loaded images trigger."""
+    stagnant_rounds = 0
     for _ in range(max_steps):
-        prev_height = await page.evaluate("document.body ? document.body.scrollHeight : 0")
-        await page.evaluate("window.scrollBy(0, window.innerHeight * 0.85)")
-        await asyncio.sleep(0.35)
-        curr_pos = await page.evaluate("window.scrollY + window.innerHeight")
-        new_height = await page.evaluate("document.body ? document.body.scrollHeight : 0")
-        if curr_pos >= new_height - 50 and new_height == prev_height:
-            break
+        metrics = await page.evaluate(
+            """() => {
+                const sh = document.body ? document.body.scrollHeight : document.documentElement.scrollHeight;
+                const y = window.scrollY;
+                const vh = window.innerHeight;
+                window.scrollBy(0, Math.max(400, Math.floor(vh * 0.85)));
+                return { sh, y, vh };
+            }"""
+        )
+        await asyncio.sleep(0.4)
+        after = await page.evaluate(
+            """() => {
+                const sh = document.body ? document.body.scrollHeight : document.documentElement.scrollHeight;
+                return { sh, atBottom: (window.scrollY + window.innerHeight) >= (sh - 40) };
+            }"""
+        )
+        if after["atBottom"] and after["sh"] == metrics["sh"]:
+            stagnant_rounds += 1
+            if stagnant_rounds >= 2:
+                break
+        else:
+            stagnant_rounds = 0
+    # Scroll back to top briefly to ensure intersection observers settle
+    await page.evaluate("window.scrollTo(0, 0)")
+    await asyncio.sleep(0.25)
 
 
 async def extract_images_from_url(
@@ -168,7 +270,13 @@ async def extract_images_from_url(
     min_height: int = 300,
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> dict[str, Any]:
-    """Parses a URL (including dynamic JS rendering and auto-pagination) using Playwright."""
+    """Parses a URL (Pixiv fast API or Playwright dynamic auto-scroll + pagination)."""
+    pixiv_match = PIXIV_ARTWORK_RE.search(url)
+    if pixiv_match:
+        fast_res = await _extract_pixiv_direct_api(pixiv_match.group(1), url, user_agent)
+        if fast_res and fast_res.get("images"):
+            return _finalize_extraction(fast_res, min_width, min_height)
+
     async with session_manager._browser_lock:
         async with async_playwright() as p:
             context = await p.chromium.launch_persistent_context(
@@ -181,9 +289,8 @@ async def extract_images_from_url(
                 await session_manager.apply_manual_cookies_to_context(context)
                 page = context.pages[0] if context.pages else await context.new_page()
 
-                pixiv_match = PIXIV_ARTWORK_RE.search(url)
                 if pixiv_match:
-                    result = await _extract_pixiv_artwork(page, pixiv_match.group(1), url)
+                    result = await _extract_pixiv_artwork_browser(page, pixiv_match.group(1), url)
                     return _finalize_extraction(result, min_width, min_height)
 
                 visited: set[str] = set()
@@ -205,10 +312,15 @@ async def extract_images_from_url(
                     except Exception:
                         pass
 
-                    await _auto_scroll(page)
+                    await _auto_scroll_to_bottom(page)
                     extracted = await page.evaluate(EXTRACT_IMAGES_JS)
-                    if not page_title and extracted.get("title"):
-                        page_title = extracted["title"].strip()
+                    if not page_title:
+                        raw_title = (extracted.get("title") or "").strip()
+                        raw_author = (extracted.get("author") or "").strip()
+                        if raw_author and raw_title and raw_author.lower() not in raw_title.lower():
+                            page_title = f"{raw_author}_{raw_title}"
+                        elif raw_title:
+                            page_title = raw_title
 
                     for img in extracted.get("images", []):
                         img_url = img.get("url", "")
@@ -260,7 +372,6 @@ def _finalize_extraction(
     for idx, img in enumerate(images):
         w = img.get("width", 0)
         h = img.get("height", 0)
-        # Keep images with unknown dimensions (0x0) selected by default; filter known tiny icons/ads
         too_small = (w > 0 and w < min_width) or (h > 0 and h < min_height)
         img["index"] = idx + 1
         img["selected"] = not too_small

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -21,7 +22,11 @@ from .config import (
     load_settings,
     save_settings,
 )
-from .downloader import download_images, sanitize_folder_name
+from .downloader import (
+    download_images,
+    retry_single_failed_image,
+    sanitize_folder_name,
+)
 from .history_backup import (
     add_history_record,
     export_backup,
@@ -30,7 +35,12 @@ from .history_backup import (
     save_history,
 )
 from .parser.extractor import extract_images_from_url
-from .pdf_merger import merge_images_to_pdf
+from .pdf_merger import (
+    get_cached_cover_for_pdf,
+    inspect_pdf,
+    merge_images_to_pdf,
+    merge_pdfs_with_bookmarks,
+)
 from .session_manager import PRESET_LOGIN_SITES, session_manager
 
 ensure_data_dirs()
@@ -79,6 +89,13 @@ class DownloadConfirmRequest(BaseModel):
     task_id: str
     selected_urls: list[str] | None = None
     output_mode: str | None = None
+    pdf_quality_mode: str | None = None
+
+
+class RetrySingleImageRequest(BaseModel):
+    index: int
+    url: str
+    referer: str = ""
 
 
 class LoginWindowRequest(BaseModel):
@@ -88,6 +105,21 @@ class LoginWindowRequest(BaseModel):
 class ManualCookieRequest(BaseModel):
     domain: str
     cookie: str
+
+
+class PdfToolboxInspectRequest(BaseModel):
+    paths: list[str]
+
+
+class PdfToolboxMergeRequest(BaseModel):
+    pdf_paths: list[str]
+    output_name: str
+    output_dir: str | None = None
+    delete_originals: bool = False
+
+
+class OpenFileRequest(BaseModel):
+    path: str
 
 
 @app.websocket("/ws")
@@ -121,7 +153,6 @@ async def api_update_settings(settings: AppSettings) -> AppSettings:
 
 @app.post("/api/pick-folder")
 async def api_pick_folder() -> dict[str, str]:
-    """Opens native Windows folder picker dialog."""
     def _pick() -> str:
         try:
             import tkinter as tk
@@ -138,6 +169,67 @@ async def api_pick_folder() -> dict[str, str]:
 
     folder = await asyncio.to_thread(_pick)
     return {"path": folder}
+
+
+@app.post("/api/pdf-toolbox/pick-files")
+async def api_pick_pdf_files() -> dict[str, list[dict[str, Any]]]:
+    def _pick() -> list[str]:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            files = filedialog.askopenfilenames(
+                title="選取要合併的 PDF 檔案",
+                filetypes=[("PDF 檔案", "*.pdf")],
+            )
+            root.destroy()
+            return list(files or [])
+        except Exception:
+            return []
+
+    paths = await asyncio.to_thread(_pick)
+    inspected = [await asyncio.to_thread(inspect_pdf, p) for p in paths]
+    return {"files": inspected}
+
+
+@app.post("/api/pdf-toolbox/inspect")
+async def api_inspect_pdfs(req: PdfToolboxInspectRequest) -> dict[str, list[dict[str, Any]]]:
+    inspected = [await asyncio.to_thread(inspect_pdf, p) for p in req.paths]
+    return {"files": inspected}
+
+
+@app.post("/api/pdf-toolbox/merge")
+async def api_merge_pdfs(req: PdfToolboxMergeRequest) -> dict[str, Any]:
+    settings = load_settings()
+    out_dir = Path(req.output_dir or settings.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clean_name = sanitize_folder_name(req.output_name or "ComicVault_Merged")
+    if not clean_name.lower().endswith(".pdf"):
+        clean_name += ".pdf"
+    output_pdf_path = str(out_dir / clean_name)
+
+    try:
+        result = await asyncio.to_thread(
+            merge_pdfs_with_bookmarks,
+            req.pdf_paths,
+            output_pdf_path,
+            req.delete_originals,
+        )
+        add_history_record(
+            url=f"local://merged/{clean_name}",
+            title=Path(clean_name).stem,
+            image_count=result["page_count"],
+            output_path=result["output_path"],
+            output_mode="pdf",
+            page_count=result["page_count"],
+            file_size=result["file_size"],
+        )
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/login/open")
@@ -196,11 +288,13 @@ async def api_enqueue_tasks(req: EnqueueRequest) -> list[dict[str, Any]]:
             "id": task_id,
             "url": url,
             "title": url,
-            "status": "queued",  # queued | parsing | ready_preview | downloading | merging | done | error
+            "status": "queued",
             "already_downloaded": url in history_urls,
             "skip_preview": skip_preview,
             "pages_crawled": 0,
             "images": [],
+            "failed_items": [],
+            "target_dir": "",
             "cookie_header": "",
             "progress_current": 0,
             "progress_total": 0,
@@ -259,9 +353,11 @@ async def _download_single_task(
     task: dict[str, Any],
     settings: AppSettings,
     override_output_mode: str | None = None,
+    override_pdf_quality: str | None = None,
 ) -> None:
     task["status"] = "downloading"
     task["error"] = ""
+    task["failed_items"] = []
     await hub.broadcast({"type": "task_update", "task": task})
 
     async def on_prog(ev: dict[str, Any]) -> None:
@@ -281,22 +377,35 @@ async def _download_single_task(
             create_subfolder=settings.create_subfolder,
             cookie_header=task.get("cookie_header", ""),
             user_agent=settings.user_agent,
+            concurrency=settings.concurrency,
+            request_delay_sec=settings.request_delay_sec,
             on_progress=on_prog,
         )
+        task["target_dir"] = dl["target_dir"]
+        task["failed_items"] = dl["failed_items"]
+
         output_mode = override_output_mode or settings.output_mode
+        pdf_quality = override_pdf_quality or settings.pdf_quality_mode
         final_output = dl["target_dir"]
+        page_count = dl["success_count"]
+        file_size = 0
 
         if output_mode == "pdf" and dl["downloaded_files"]:
             task["status"] = "merging"
             await hub.broadcast({"type": "task_update", "task": task})
             pdf_name = f"{sanitize_folder_name(task['title'])}.pdf"
             pdf_path = str(Path(settings.output_dir) / pdf_name)
-            final_output = await asyncio.to_thread(
+            pdf_info = await asyncio.to_thread(
                 merge_images_to_pdf,
                 dl["downloaded_files"],
                 pdf_path,
                 settings.delete_temp_after_pdf,
+                pdf_quality,
+                settings.pdf_optimized_width,
             )
+            final_output = pdf_info["pdf_path"]
+            page_count = pdf_info["page_count"]
+            file_size = pdf_info["file_size"]
 
         task["output_path"] = final_output
         task["status"] = "done" if dl["success_count"] > 0 else "error"
@@ -309,6 +418,8 @@ async def _download_single_task(
                 image_count=dl["success_count"],
                 output_path=final_output,
                 output_mode=output_mode,
+                page_count=page_count,
+                file_size=file_size,
             )
             task["already_downloaded"] = True
     except Exception as exc:
@@ -328,7 +439,9 @@ async def api_confirm_download(req: DownloadConfirmRequest) -> dict[str, Any]:
         for img in task["images"]:
             img["selected"] = img["url"] in selected_set
     settings = load_settings()
-    asyncio.create_task(_download_single_task(task, settings, req.output_mode))
+    asyncio.create_task(
+        _download_single_task(task, settings, req.output_mode, req.pdf_quality_mode)
+    )
     return {"status": "started", "task_id": task["id"]}
 
 
@@ -345,12 +458,36 @@ async def api_retry_task(task_id: str) -> dict[str, Any]:
     return {"status": "retrying", "task_id": task_id}
 
 
+@app.post("/api/tasks/{task_id}/retry-image")
+async def api_retry_single_image(task_id: str, req: RetrySingleImageRequest) -> dict[str, Any]:
+    task = TASKS.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="找不到指定任務")
+    settings = load_settings()
+    target_dir = task.get("target_dir") or settings.output_dir
+    saved, err = await retry_single_failed_image(
+        target_dir=target_dir,
+        seq_index=req.index,
+        img_url=req.url,
+        referer=req.referer,
+        source_url=task["url"],
+        cookie_header=task.get("cookie_header", ""),
+        user_agent=settings.user_agent,
+    )
+    if saved:
+        task["failed_items"] = [f for f in task.get("failed_items", []) if f["index"] != req.index]
+        task["success_count"] = int(task.get("success_count", 0)) + 1
+        task["fail_count"] = len(task["failed_items"])
+        await hub.broadcast({"type": "task_update", "task": task})
+        return {"status": "ok", "saved_path": saved}
+    raise HTTPException(status_code=502, detail=f"補抓失敗：{err}")
+
+
 @app.get("/api/proxy-image")
 async def api_proxy_image(
     url: str = Query(...),
     referer: str = Query(""),
 ) -> Response:
-    """Proxies preview thumbnails with domain Referer & Cookie so Pixiv/DMM previews load cleanly."""
     settings = load_settings()
     cookie_header = await session_manager.extract_cookies_for_url(referer or url)
     headers = session_manager.build_download_headers(
@@ -370,6 +507,86 @@ async def api_proxy_image(
             )
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"圖片預覽載入失敗: {exc}")
+
+
+@app.get("/api/bookshelf")
+async def api_get_bookshelf() -> list[dict[str, Any]]:
+    """Returns downloaded PDFs & history items with page count, size, and cover availability."""
+    settings = load_settings()
+    records = load_history()
+    seen_paths: set[str] = set()
+    shelf: list[dict[str, Any]] = []
+
+    for r in records:
+        out_path = r.get("output_path") or ""
+        p = Path(out_path) if out_path else None
+        is_pdf = bool(p and p.suffix.lower() == ".pdf" and p.exists())
+        if is_pdf and p:
+            seen_paths.add(str(p.resolve()))
+            info = await asyncio.to_thread(inspect_pdf, str(p))
+            shelf.append(
+                {
+                    "title": r.get("title") or p.stem,
+                    "url": r.get("url") or "",
+                    "output_path": str(p),
+                    "is_pdf": True,
+                    "page_count": info["page_count"] or r.get("page_count") or r.get("image_count", 0),
+                    "file_size": info["file_size"],
+                    "downloaded_at": r.get("downloaded_at", ""),
+                }
+            )
+        else:
+            shelf.append(
+                {
+                    "title": r.get("title") or out_path,
+                    "url": r.get("url") or "",
+                    "output_path": out_path,
+                    "is_pdf": False,
+                    "page_count": r.get("image_count", 0),
+                    "file_size": r.get("file_size", 0),
+                    "downloaded_at": r.get("downloaded_at", ""),
+                }
+            )
+
+    # Also scan output_dir for any local PDFs not yet in history
+    out_dir = Path(settings.output_dir)
+    if out_dir.exists():
+        for pdf_file in sorted(out_dir.glob("*.pdf"), key=lambda x: x.stat().st_mtime, reverse=True):
+            resolved = str(pdf_file.resolve())
+            if resolved not in seen_paths:
+                info = await asyncio.to_thread(inspect_pdf, str(pdf_file))
+                shelf.append(
+                    {
+                        "title": pdf_file.stem,
+                        "url": "",
+                        "output_path": str(pdf_file),
+                        "is_pdf": True,
+                        "page_count": info["page_count"],
+                        "file_size": info["file_size"],
+                        "downloaded_at": "",
+                    }
+                )
+    return shelf
+
+
+@app.get("/api/bookshelf/cover")
+async def api_bookshelf_cover(path: str = Query(...)) -> Response:
+    cover = await asyncio.to_thread(get_cached_cover_for_pdf, path)
+    if cover and cover.exists():
+        return FileResponse(str(cover), media_type="image/jpeg")
+    raise HTTPException(status_code=404, detail="無封面縮圖")
+
+
+@app.post("/api/bookshelf/open")
+async def api_bookshelf_open(req: OpenFileRequest) -> dict[str, str]:
+    p = Path(req.path)
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="找不到檔案或資料夾")
+    try:
+        os.startfile(str(p))  # type: ignore[attr-defined]
+        return {"status": "opened"}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.get("/api/history")

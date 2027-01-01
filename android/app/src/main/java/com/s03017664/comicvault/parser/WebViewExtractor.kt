@@ -39,7 +39,8 @@ class WebViewExtractor(
     ): ExtractionResult {
         val pixivMatch = pixivRegex.find(startUrl)
         if (pixivMatch != null) {
-            return extractPixivArtwork(pixivMatch.groupValues[1], startUrl, minWidth, minHeight)
+            val fast = extractPixivArtwork(pixivMatch.groupValues[1], startUrl, minWidth, minHeight)
+            if (fast.images.isNotEmpty()) return fast
         }
 
         val visited = mutableSetOf<String>()
@@ -100,45 +101,53 @@ class WebViewExtractor(
             val detailReq = Request.Builder()
                 .url("https://www.pixiv.net/ajax/illust/$illustId")
                 .header("Referer", sourceUrl)
+                .header("Accept", "application/json")
                 .build()
             okHttpClient.newCall(detailReq).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    val root = JSONObject(resp.body?.string().orEmpty())
-                    val illustTitle = root.optJSONObject("body")?.optString("illustTitle").orEmpty()
-                    if (illustTitle.isNotBlank()) title = "${illustId}_$illustTitle"
+                    val body = JSONObject(resp.body?.string().orEmpty()).optJSONObject("body")
+                    if (body != null) {
+                        val illustTitle = body.optString("illustTitle").trim()
+                        val author = body.optString("userName").trim()
+                        val parts = listOf(illustId, author, illustTitle).filter { it.isNotBlank() }
+                        if (parts.isNotEmpty()) title = parts.joinToString("_")
+                    }
                 }
             }
         }
 
-        val pagesReq = Request.Builder()
-            .url("https://www.pixiv.net/ajax/illust/$illustId/pages")
-            .header("Referer", sourceUrl)
-            .build()
-        okHttpClient.newCall(pagesReq).execute().use { resp ->
-            if (resp.isSuccessful) {
-                val root = JSONObject(resp.body?.string().orEmpty())
-                val arr = root.optJSONArray("body") ?: JSONArray()
-                for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val urls = item.optJSONObject("urls") ?: continue
-                    val orig = urls.optString("original")
-                        .ifBlank { urls.optString("regular") }
-                        .ifBlank { urls.optString("small") }
-                    if (orig.isNotBlank()) {
-                        val w = item.optInt("width", 0)
-                        val h = item.optInt("height", 0)
-                        val tooSmall = (w in 1 until minWidth) || (h in 1 until minHeight)
-                        images.add(
-                            ImageItem(
-                                index = images.size + 1,
-                                url = orig,
-                                width = w,
-                                height = h,
-                                alt = "${title}_p${i + 1}",
-                                referer = "https://www.pixiv.net/",
-                                selected = !tooSmall
+        runCatching {
+            val pagesReq = Request.Builder()
+                .url("https://www.pixiv.net/ajax/illust/$illustId/pages")
+                .header("Referer", sourceUrl)
+                .header("Accept", "application/json")
+                .build()
+            okHttpClient.newCall(pagesReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val root = JSONObject(resp.body?.string().orEmpty())
+                    val arr = root.optJSONArray("body") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val urls = item.optJSONObject("urls") ?: continue
+                        val orig = urls.optString("original")
+                            .ifBlank { urls.optString("regular") }
+                            .ifBlank { urls.optString("small") }
+                        if (orig.isNotBlank()) {
+                            val w = item.optInt("width", 0)
+                            val h = item.optInt("height", 0)
+                            val tooSmall = (w in 1 until minWidth) || (h in 1 until minHeight)
+                            images.add(
+                                ImageItem(
+                                    index = images.size + 1,
+                                    url = orig,
+                                    width = w,
+                                    height = h,
+                                    alt = "${title}_p${i + 1}",
+                                    referer = "https://www.pixiv.net/",
+                                    selected = !tooSmall
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
@@ -179,20 +188,33 @@ class WebViewExtractor(
                     }
                 }
 
-                // Trigger lazy-load scrolling and wait briefly for dynamic images
-                repeat(4) {
-                    webView.evaluateJavascript("window.scrollBy(0, window.innerHeight);", null)
-                    delay(450L)
+                // Segmented Auto-Scroll all the way to the bottom until scrollHeight stabilizes
+                var stagnant = 0
+                var lastHeight = -1
+                for (step in 0 until 24) {
+                    val metricsStr = evalJs(
+                        webView,
+                        """(function(){
+                            var sh = document.body ? document.body.scrollHeight : document.documentElement.scrollHeight;
+                            window.scrollBy(0, Math.max(500, Math.floor(window.innerHeight * 0.85)));
+                            var atBottom = (window.scrollY + window.innerHeight) >= (sh - 40);
+                            return sh + ":" + (atBottom ? "1" : "0");
+                        })();"""
+                    ).trim('"')
+                    delay(400L)
+                    val parts = metricsStr.split(":")
+                    val curHeight = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                    val atBottom = parts.getOrNull(1) == "1"
+                    if (atBottom && curHeight == lastHeight) {
+                        stagnant++
+                        if (stagnant >= 2) break
+                    } else {
+                        stagnant = 0
+                    }
+                    lastHeight = curHeight
                 }
 
-                val rawJson = withTimeoutOrNull(10_000L) {
-                    suspendCancellableCoroutine<String> { cont ->
-                        webView.evaluateJavascript(DOM_EXTRACT_JS) { value ->
-                            if (cont.isActive) cont.resume(value ?: "{}")
-                        }
-                    }
-                } ?: "{}"
-
+                val rawJson = evalJs(webView, DOM_EXTRACT_JS)
                 parseJsResult(rawJson)
             } finally {
                 webView.stopLoading()
@@ -200,11 +222,29 @@ class WebViewExtractor(
             }
         }
 
+    private suspend fun evalJs(webView: WebView, script: String): String {
+        return withTimeoutOrNull(8_000L) {
+            suspendCancellableCoroutine<String> { cont ->
+                webView.evaluateJavascript(script) { value ->
+                    if (cont.isActive) cont.resume(value ?: "{}")
+                }
+            }
+        } ?: "{}"
+    }
+
     private fun parseJsResult(rawJsReturn: String): SinglePageResult {
         val unquoted = runCatching { JSONObject("{\"v\":$rawJsReturn}").getString("v") }
             .getOrDefault(rawJsReturn)
         val obj = runCatching { JSONObject(unquoted) }.getOrDefault(JSONObject())
-        val title = obj.optString("title", "")
+        val rawTitle = obj.optString("title", "").trim()
+        val rawAuthor = obj.optString("author", "").trim()
+        val title = if (rawAuthor.isNotBlank() && rawTitle.isNotBlank() &&
+            !rawTitle.contains(rawAuthor, ignoreCase = true)
+        ) {
+            "${rawAuthor}_$rawTitle"
+        } else {
+            rawTitle
+        }
         val nextUrl = obj.optString("nextUrl", "").ifBlank { null }
         val arr = obj.optJSONArray("images") ?: JSONArray()
         val list = mutableListOf<ImageItem>()
@@ -251,6 +291,7 @@ class WebViewExtractor(
                         img.getAttribute('data-original'),
                         img.getAttribute('data-src'),
                         img.getAttribute('data-lazy-src'),
+                        img.getAttribute('data-actualsrc'),
                         parseSrcset(img.getAttribute('data-srcset')),
                         parseSrcset(img.getAttribute('srcset')),
                         img.currentSrc,
@@ -283,7 +324,8 @@ class WebViewExtractor(
                         }
                     }
                 }
-                return JSON.stringify({ title: document.title || '', images, nextUrl });
+                const author = (document.querySelector('meta[name="author"]')?.getAttribute('content') || '').trim();
+                return JSON.stringify({ title: document.title || '', author, images, nextUrl });
             })();
         """.trimIndent()
     }
