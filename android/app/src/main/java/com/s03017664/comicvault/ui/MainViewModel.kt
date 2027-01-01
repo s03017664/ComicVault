@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.s03017664.comicvault.ComicVaultApp
 import com.s03017664.comicvault.data.*
 import com.s03017664.comicvault.network.ImageDownloader
+import com.s03017664.comicvault.output.ChapterMergeGroup
 import com.s03017664.comicvault.output.PdfMerger
 import com.s03017664.comicvault.output.SafStorageManager
 import com.s03017664.comicvault.parser.WebViewExtractor
@@ -80,6 +81,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = null
     }
 
+    fun toggleTaskIncludeInMerge(taskId: String) {
+        updateTask(taskId) { it.copy(includeInMerge = !it.includeInMerge) }
+    }
+
+    fun moveTask(fromIndex: Int, toIndex: Int) {
+        _tasks.update { list ->
+            if (fromIndex !in list.indices || toIndex !in list.indices) return@update list
+            list.toMutableList().apply {
+                val moved = removeAt(fromIndex)
+                add(toIndex, moved)
+            }
+        }
+    }
+
     fun enqueueSharedText(sharedText: String) {
         val extracted = urlRegex.findAll(sharedText).map { it.value.trimEnd('.', ',', ')', ']') }.distinct().toList()
         if (extracted.isEmpty()) {
@@ -87,10 +102,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _statusBanner.value = "已從系統分享加入 ${extracted.size} 條連結"
-        enqueueUrls(extracted.joinToString("\n"), _settings.value.skipPreviewForBatch)
+        val s = _settings.value
+        enqueueUrls(
+            rawText = extracted.joinToString("\n"),
+            skipPreviewOverride = s.skipPreviewForBatch,
+            outputModeOverride = s.outputMode,
+            pdfBatchModeOverride = s.pdfBatchMode,
+            combinedPdfName = "ComicVault_Batch_Combined",
+            deleteTempOverride = s.deleteTempAfterPdf
+        )
     }
 
-    fun enqueueUrls(rawText: String, skipPreviewOverride: Boolean) {
+    fun enqueueUrls(
+        rawText: String,
+        skipPreviewOverride: Boolean,
+        outputModeOverride: OutputMode = _settings.value.outputMode,
+        pdfBatchModeOverride: PdfBatchMode = _settings.value.pdfBatchMode,
+        combinedPdfName: String = "ComicVault_Batch_Combined",
+        deleteTempOverride: Boolean = _settings.value.deleteTempAfterPdf
+    ) {
         val urls = rawText.lines()
             .map { it.trim() }
             .filter { it.startsWith("http://") || it.startsWith("https://") }
@@ -104,7 +134,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 title = url,
                 status = TaskStatus.QUEUED,
                 alreadyDownloaded = url in historyUrls,
-                skipPreview = skipPreviewOverride
+                skipPreview = skipPreviewOverride,
+                includeInMerge = true
             )
         }
         _tasks.update { it + created }
@@ -112,15 +143,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _selectedTaskId.value = created.first().id
         }
 
+        val combineAfter = outputModeOverride == OutputMode.PDF && pdfBatchModeOverride == PdfBatchMode.COMBINED
+
         viewModelScope.launch {
             for (t in created) {
                 parseTask(t.id)
                 val parsed = _tasks.value.find { it.id == t.id }
                 if (parsed != null && parsed.status == TaskStatus.READY_PREVIEW && parsed.skipPreview) {
-                    startDownload(t.id, _settings.value.outputMode, _settings.value.pdfQualityMode)
+                    val dlMode = if (combineAfter) OutputMode.FOLDER else outputModeOverride
+                    downloadTask(t.id, dlMode, _settings.value.pdfQualityMode)
+                }
+            }
+            if (combineAfter && skipPreviewOverride) {
+                val createdIds = created.map { it.id }.toSet()
+                val ready = _tasks.value.filter { it.id in createdIds && it.includeInMerge && it.status == TaskStatus.DONE }
+                val expectedCount = _tasks.value.count { it.id in createdIds && it.includeInMerge }
+                if (ready.isNotEmpty() && ready.size == expectedCount) {
+                    combineTasksInternal(
+                        tasksToCombine = ready,
+                        outputName = combinedPdfName,
+                        qualityMode = _settings.value.pdfQualityMode,
+                        deleteTempFiles = deleteTempOverride
+                    )
                 }
             }
         }
+    }
+
+    fun combineSelectedQueueTasks(
+        outputName: String,
+        qualityMode: PdfQualityMode,
+        deleteTempFiles: Boolean
+    ) {
+        val selected = _tasks.value.filter {
+            it.includeInMerge && (it.cachedImagePaths.isNotEmpty() || it.outputUri.isNotBlank())
+        }
+        if (selected.isEmpty()) {
+            _statusBanner.value = "沒有已完成下載且被勾選的連結可合併"
+            return
+        }
+        viewModelScope.launch {
+            combineTasksInternal(selected, outputName, qualityMode, deleteTempFiles)
+        }
+    }
+
+    private suspend fun combineTasksInternal(
+        tasksToCombine: List<DownloadTask>,
+        outputName: String,
+        qualityMode: PdfQualityMode,
+        deleteTempFiles: Boolean
+    ) {
+        val cleanName = outputName.trim().ifBlank { "ComicVault_Batch_Combined" }
+        DownloadForegroundService.updateProgress(app, "ComicVault 合併合訂本 PDF", cleanName, 0, 0)
+        runCatching {
+            val chapters = tasksToCombine.map { t ->
+                ChapterMergeGroup(
+                    title = t.title,
+                    imageFiles = t.cachedImagePaths.map { File(it) }.filter { it.exists() },
+                    pdfUriOrPath = if (t.outputSummary.endsWith(".pdf", true)) t.outputUri else ""
+                )
+            }
+            val tempOut = File(app.cacheDir, "cv_batch_${System.currentTimeMillis()}.pdf")
+            val stats = pdfMerger.mergeChapterGroupsToSinglePdf(
+                context = app,
+                chapters = chapters,
+                outputPdfFile = tempOut,
+                qualityMode = qualityMode,
+                deleteTempFiles = deleteTempFiles
+            )
+            val saved = storage.savePdfToDestination(tempOut, cleanName, _settings.value.safTreeUri)
+            tempOut.delete()
+
+            val updatedHistory = store.addHistory(
+                HistoryRecord(
+                    url = "local://batch-combined/${storage.sanitizeName(cleanName)}",
+                    title = cleanName.removeSuffix(".pdf"),
+                    imageCount = stats.pageCount,
+                    pageCount = stats.pageCount,
+                    fileSizeBytes = saved.fileSizeBytes,
+                    outputSummary = saved.displaySummary,
+                    outputUri = saved.openableUriOrPath,
+                    outputMode = OutputMode.PDF
+                )
+            )
+            _history.value = updatedHistory
+            _statusBanner.value = "合訂本合併成功！共 ${stats.pageCount} 頁（${stats.bookmarkCount} 章節書籤）→ ${saved.displaySummary}"
+        }.onFailure { err ->
+            _statusBanner.value = "合訂本合併失敗：${err.message}"
+        }
+        DownloadForegroundService.stop(app)
     }
 
     fun clearTasks() {
@@ -130,8 +241,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun retryTask(taskId: String) {
         val task = _tasks.value.find { it.id == taskId } ?: return
+        val s = _settings.value
+        val dlMode = if (s.outputMode == OutputMode.PDF && s.pdfBatchMode == PdfBatchMode.COMBINED) {
+            OutputMode.FOLDER
+        } else {
+            s.outputMode
+        }
         if (task.images.isNotEmpty()) {
-            startDownload(taskId, _settings.value.outputMode, _settings.value.pdfQualityMode)
+            startDownload(taskId, dlMode, s.pdfQualityMode)
         } else {
             viewModelScope.launch { parseTask(taskId) }
         }
@@ -151,9 +268,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 updateTask(taskId) { t ->
                     val remaining = t.failedItems.filterNot { it.index == failedItem.index }
+                    val updatedPaths = (t.cachedImagePaths + file.absolutePath).distinct().sorted()
                     t.copy(
+                        cachedImagePaths = updatedPaths,
                         failedItems = remaining,
-                        successCount = t.successCount + 1,
+                        successCount = updatedPaths.size,
                         failCount = remaining.size
                     )
                 }
@@ -243,13 +362,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         DownloadServiceBridge.resetCancel()
-        DownloadForegroundService.updateProgress(
-            app,
-            "ComicVault 下載中",
-            task.title,
-            0,
-            selected.size
-        )
+        DownloadForegroundService.updateProgress(app, "ComicVault 下載中", task.title, 0, selected.size)
 
         updateTask(taskId) {
             it.copy(
@@ -272,11 +385,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 requestDelaySec = s.requestDelaySec
             ) { cur, total, ok, fail ->
                 DownloadForegroundService.updateProgress(
-                    app,
-                    "ComicVault 下載中 ($cur/$total)",
-                    task.title,
-                    cur,
-                    total
+                    app, "ComicVault 下載中 ($cur/$total)", task.title, cur, total
                 )
                 updateTask(taskId) {
                     it.copy(
@@ -292,16 +401,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 error("所有圖片下載失敗，請檢查網路或登入狀態")
             }
 
+            val cachedPaths = batch.downloadedFiles.map { it.absolutePath }
             var pageCount = batch.successCount
             val savedOutput = if (mode == OutputMode.PDF) {
                 updateTask(taskId) { it.copy(status = TaskStatus.MERGING) }
-                DownloadForegroundService.updateProgress(
-                    app,
-                    "ComicVault 合併 PDF 中",
-                    task.title,
-                    0,
-                    0
-                )
+                DownloadForegroundService.updateProgress(app, "ComicVault 合併 PDF 中", task.title, 0, 0)
                 val tempPdf = File(app.cacheDir, "cv_pdf_${taskId}.pdf")
                 val stats = pdfMerger.mergeImagesToPdf(
                     imageFiles = batch.downloadedFiles,
@@ -348,6 +452,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     status = TaskStatus.DONE,
                     alreadyDownloaded = true,
+                    cachedImagePaths = cachedPaths,
                     failedItems = batch.failedItems,
                     outputSummary = savedOutput.displaySummary,
                     outputUri = savedOutput.openableUriOrPath
@@ -471,8 +576,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun loadPdfCover(uriOrPath: String): Bitmap? {
-        return pdfMerger.renderPdfCoverBitmap(app, uriOrPath)
+    suspend fun loadPdfCover(uriOrPath: String, targetWidth: Int = 240): Bitmap? {
+        return pdfMerger.renderPdfCoverBitmap(app, uriOrPath, targetWidth)
     }
 
     private fun resolveDisplayName(uri: Uri): String {

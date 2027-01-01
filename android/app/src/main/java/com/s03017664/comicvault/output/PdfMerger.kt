@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import androidx.documentfile.provider.DocumentFile
 import com.s03017664.comicvault.data.PdfQualityMode
 import com.s03017664.comicvault.data.PdfToolboxItem
@@ -30,7 +31,17 @@ data class MergedPdfStats(
     val bookmarkCount: Int
 )
 
+data class ChapterMergeGroup(
+    val title: String,
+    val imageFiles: List<File>,
+    val pdfUriOrPath: String = ""
+)
+
 class PdfMerger {
+
+    private val coverCache = object : LruCache<String, Bitmap>(24 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
 
     suspend fun mergeImagesToPdf(
         imageFiles: List<File>,
@@ -44,45 +55,10 @@ class PdfMerger {
         try {
             for (file in imageFiles) {
                 if (!file.exists()) continue
-                val isJpeg = file.name.endsWith(".jpg", true) || file.name.endsWith(".jpeg", true)
-
-                val pdImage = if (qualityMode == PdfQualityMode.LOSSLESS && isJpeg) {
-                    file.inputStream().use { JPEGFactory.createFromStream(doc, it) }
-                } else {
-                    val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: continue
-                    try {
-                        val processed = if (qualityMode == PdfQualityMode.OPTIMIZED && bmp.width > optimizedWidth) {
-                            val ratio = optimizedWidth.toFloat() / bmp.width.toFloat()
-                            val newH = (bmp.height * ratio).toInt().coerceAtLeast(1)
-                            Bitmap.createScaledBitmap(bmp, optimizedWidth, newH, true)
-                        } else {
-                            bmp
-                        }
-                        try {
-                            if (qualityMode == PdfQualityMode.OPTIMIZED) {
-                                val baos = ByteArrayOutputStream()
-                                processed.compress(Bitmap.CompressFormat.JPEG, 85, baos)
-                                JPEGFactory.createFromStream(doc, ByteArrayInputStream(baos.toByteArray()))
-                            } else {
-                                LosslessFactory.createFromImage(doc, processed)
-                            }
-                        } finally {
-                            if (processed !== bmp) processed.recycle()
-                        }
-                    } finally {
-                        bmp.recycle()
-                    }
+                if (appendImagePage(doc, file, qualityMode, optimizedWidth)) {
+                    pageCount++
                 }
-
-                val rect = PDRectangle(pdImage.width.toFloat(), pdImage.height.toFloat())
-                val page = PDPage(rect)
-                doc.addPage(page)
-                PDPageContentStream(doc, page).use { cs ->
-                    cs.drawImage(pdImage, 0f, 0f, rect.width, rect.height)
-                }
-                pageCount++
             }
-
             outputPdfFile.parentFile?.mkdirs()
             doc.save(outputPdfFile)
         } finally {
@@ -93,6 +69,85 @@ class PdfMerger {
             imageFiles.forEach { runCatching { it.delete() } }
         }
         MergedPdfStats(outputPdfFile, pageCount, 0)
+    }
+
+    suspend fun mergeChapterGroupsToSinglePdf(
+        context: Context,
+        chapters: List<ChapterMergeGroup>,
+        outputPdfFile: File,
+        qualityMode: PdfQualityMode = PdfQualityMode.LOSSLESS,
+        optimizedWidth: Int = 1600,
+        deleteTempFiles: Boolean = false
+    ): MergedPdfStats = withContext(Dispatchers.IO) {
+        if (chapters.isEmpty()) error("沒有可合併的任務章節")
+
+        val destDoc = PDDocument()
+        val outline = PDDocumentOutline()
+        destDoc.documentCatalog.documentOutline = outline
+
+        val openedSources = mutableListOf<PDDocument>()
+        var totalPages = 0
+        var bookmarkCount = 0
+
+        try {
+            for (chap in chapters) {
+                val startPageIdx = totalPages
+                if (chap.imageFiles.isNotEmpty()) {
+                    for (file in chap.imageFiles) {
+                        if (file.exists() && appendImagePage(destDoc, file, qualityMode, optimizedWidth)) {
+                            totalPages++
+                        }
+                    }
+                } else if (chap.pdfUriOrPath.isNotBlank()) {
+                    val srcDoc = openPdDocument(context, chap.pdfUriOrPath)
+                    if (srcDoc != null) {
+                        openedSources.add(srcDoc)
+                        for (i in 0 until srcDoc.numberOfPages) {
+                            destDoc.importPage(srcDoc.getPage(i))
+                            totalPages++
+                        }
+                    }
+                }
+
+                if (totalPages > startPageIdx) {
+                    val dest = PDPageFitDestination().apply {
+                        page = destDoc.getPage(startPageIdx)
+                    }
+                    val bookmark = PDOutlineItem().apply {
+                        title = chap.title.removeSuffix(".pdf")
+                        destination = dest
+                    }
+                    outline.addLast(bookmark)
+                    bookmarkCount++
+                }
+            }
+
+            if (totalPages == 0) error("選取的任務中沒有可合併的頁面，請先完成下載")
+            outline.openNode()
+            outputPdfFile.parentFile?.mkdirs()
+            destDoc.save(outputPdfFile)
+        } finally {
+            destDoc.close()
+            openedSources.forEach { runCatching { it.close() } }
+        }
+
+        if (deleteTempFiles) {
+            chapters.forEach { chap ->
+                chap.imageFiles.forEach { runCatching { it.delete() } }
+                if (chap.pdfUriOrPath.isNotBlank()) {
+                    runCatching {
+                        if (chap.pdfUriOrPath.startsWith("content://")) {
+                            DocumentFile.fromSingleUri(context, Uri.parse(chap.pdfUriOrPath))?.delete()
+                        } else {
+                            val f = File(chap.pdfUriOrPath)
+                            if (f.canonicalPath != outputPdfFile.canonicalPath) f.delete()
+                        }
+                    }
+                }
+            }
+        }
+
+        MergedPdfStats(outputPdfFile, totalPages, bookmarkCount)
     }
 
     suspend fun mergePdfsWithBookmarks(
@@ -168,26 +223,79 @@ class PdfMerger {
             }.getOrDefault(0 to 0L)
         }
 
-    suspend fun renderPdfCoverBitmap(context: Context, uriOrPath: String): Bitmap? =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val pfd = openParcelFileDescriptor(context, uriOrPath) ?: return@withContext null
-                pfd.use { fd ->
-                    PdfRenderer(fd).use { renderer ->
-                        if (renderer.pageCount <= 0) return@withContext null
-                        renderer.openPage(0).use { page ->
-                            val targetW = 300
-                            val targetH = ((page.height.toFloat() / page.width.coerceAtLeast(1)) * targetW)
-                                .toInt().coerceIn(120, 480)
-                            val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                            bmp.eraseColor(android.graphics.Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            bmp
-                        }
+    suspend fun renderPdfCoverBitmap(
+        context: Context,
+        uriOrPath: String,
+        targetWidth: Int = 240
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val cacheKey = "$uriOrPath|$targetWidth"
+        coverCache.get(cacheKey)?.let { cached ->
+            if (!cached.isRecycled) return@withContext cached
+        }
+
+        runCatching {
+            val pfd = openParcelFileDescriptor(context, uriOrPath) ?: return@withContext null
+            pfd.use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    if (renderer.pageCount <= 0) return@withContext null
+                    renderer.openPage(0).use { page ->
+                        val w = targetWidth.coerceIn(120, 1080)
+                        val h = ((page.height.toFloat() / page.width.coerceAtLeast(1)) * w)
+                            .toInt().coerceIn(120, 1600)
+                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        coverCache.put(cacheKey, bmp)
+                        bmp
                     }
                 }
-            }.getOrNull()
+            }
+        }.getOrNull()
+    }
+
+    private fun appendImagePage(
+        doc: PDDocument,
+        file: File,
+        qualityMode: PdfQualityMode,
+        optimizedWidth: Int
+    ): Boolean {
+        val isJpeg = file.name.endsWith(".jpg", true) || file.name.endsWith(".jpeg", true)
+        val pdImage = if (qualityMode == PdfQualityMode.LOSSLESS && isJpeg) {
+            file.inputStream().use { JPEGFactory.createFromStream(doc, it) }
+        } else {
+            val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return false
+            try {
+                val processed = if (qualityMode == PdfQualityMode.OPTIMIZED && bmp.width > optimizedWidth) {
+                    val ratio = optimizedWidth.toFloat() / bmp.width.toFloat()
+                    val newH = (bmp.height * ratio).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(bmp, optimizedWidth, newH, true)
+                } else {
+                    bmp
+                }
+                try {
+                    if (qualityMode == PdfQualityMode.OPTIMIZED) {
+                        val baos = ByteArrayOutputStream()
+                        processed.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+                        JPEGFactory.createFromStream(doc, ByteArrayInputStream(baos.toByteArray()))
+                    } else {
+                        LosslessFactory.createFromImage(doc, processed)
+                    }
+                } finally {
+                    if (processed !== bmp) processed.recycle()
+                }
+            } finally {
+                bmp.recycle()
+            }
         }
+
+        val rect = PDRectangle(pdImage.width.toFloat(), pdImage.height.toFloat())
+        val page = PDPage(rect)
+        doc.addPage(page)
+        PDPageContentStream(doc, page).use { cs ->
+            cs.drawImage(pdImage, 0f, 0f, rect.width, rect.height)
+        }
+        return true
+    }
 
     private fun openPdDocument(context: Context, uriOrPath: String): PDDocument? {
         return runCatching {

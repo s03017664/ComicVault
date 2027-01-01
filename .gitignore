@@ -21,12 +21,7 @@ desktop/.venv/
 desktop/__pycache__/
 **/__pycache__/
 *.py[cod]
-desktop/data/browser_profile/
-desktop/data/downloads/
-desktop/data/*.db
-desktop/data/*.sqlite
-desktop/data/settings.json
-desktop/data/history.json
+desktop/data/
 
 # OS / Editor
 .DS_Store

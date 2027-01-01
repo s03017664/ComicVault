@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ComicVault v1.1.0</title>
+  <title>ComicVault v1.2.0</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -11,7 +11,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">CV</span>
-      <h1>ComicVault <span class="version-badge">v1.1.0</span></h1>
+      <h1>ComicVault <span class="version-badge">v1.2.0</span></h1>
     </div>
     <nav class="tabs" id="mainTabs">
       <button class="tab-btn active" data-tab="queue">批次下載</button>
@@ -40,13 +40,35 @@
               </label>
               <select id="quickOutputMode">
                 <option value="folder">輸出：儲存至資料夾</option>
-                <option value="pdf">輸出：合併為單一 PDF</option>
+                <option value="pdf">輸出：合併為 PDF</option>
               </select>
               <select id="quickPdfQuality">
                 <option value="lossless">PDF 畫質：原圖無損</option>
                 <option value="optimized">PDF 畫質：閱讀最佳化 (85%)</option>
               </select>
             </div>
+
+            <!-- Multi-URL PDF Batch Mode Panel (shown when Output = PDF) -->
+            <div id="pdfBatchModePanel" class="sub-panel" style="display:none;">
+              <div class="form-group" style="margin-bottom:8px;">
+                <label>多連結 PDF 輸出模式</label>
+                <select id="quickPdfBatchMode">
+                  <option value="individual">每條連結各自輸出獨立 PDF（預設）</option>
+                  <option value="combined">批次連結全部合併為單一 PDF（含章節書籤）</option>
+                </select>
+              </div>
+              <div id="combinedPdfOptions" style="display:none;">
+                <div class="form-group" style="margin-bottom:6px;">
+                  <label>合訂本 PDF 自訂檔名</label>
+                  <input type="text" id="combinedPdfNameInput" placeholder="例如：合訂本_系列全集" value="ComicVault_Batch_Combined" />
+                </div>
+                <label class="checkbox-label" style="margin:4px 0;">
+                  <input type="checkbox" id="batchDeleteTempCheck" />
+                  <span>合併完成後自動刪除暫存圖片／個別分檔</span>
+                </label>
+              </div>
+            </div>
+
             <div class="actions-row">
               <button id="enqueueBtn" class="btn btn-primary">開始解析／加入佇列</button>
               <button id="clearTasksBtn" class="btn btn-ghost">清空佇列</button>
@@ -57,6 +79,10 @@
             <div class="card-header">
               <h2>下載任務佇列</h2>
               <span id="queueCountBadge" class="badge">0</span>
+            </div>
+            <div class="queue-combine-bar" id="queueCombineBar" style="display:none;">
+              <button id="combineQueuePdfBtn" class="btn btn-accent btn-sm">📚 將已勾選連結合併為單一 PDF（含章節書籤）</button>
+              <div id="batchCombineStatus" class="status-msg" style="margin-top:6px;"></div>
             </div>
             <div id="taskList" class="task-list">
               <p class="empty-hint">尚未加入任務。請在上方貼上網址並開始解析。</p>
@@ -89,13 +115,13 @@
     <section id="tab-toolbox" class="tab-panel">
       <div class="card">
         <div class="card-header">
-          <h2>PDF 工具箱（自由排序合併 + 自動章節書籤）</h2>
+          <h2>PDF 工具箱（封面辨識 + 自由排序合併 + 章節書籤）</h2>
           <div class="actions-row" style="margin-top:0;">
             <button id="pickPdfsBtn" class="btn btn-primary">＋ 選取本機 PDF</button>
             <button id="clearToolboxBtn" class="btn btn-ghost">清空清單</button>
           </div>
         </div>
-        <p class="desc">可透過<strong>拖曳項目</strong>或點擊<strong>上移／下移</strong>自由決定合併順序（例如 B → C → D → A → E），合併時將自動以來源檔名建立章節書籤目錄。</p>
+        <p class="desc">點擊任一項目的<strong>第一頁封面縮圖</strong>可放大預覽；支援<strong>拖曳項目</strong>或<strong>上移／下移</strong>自由排序，合併時自動以檔名建立章節書籤。</p>
 
         <div id="toolboxList" class="toolbox-list">
           <p class="empty-hint">尚未加入任何 PDF。請點擊上方「選取本機 PDF」，或從「歷史／書架」直接勾選送入。</p>
@@ -188,7 +214,7 @@
               <label>預設輸出模式</label>
               <select id="settingOutputMode">
                 <option value="folder">儲存至資料夾</option>
-                <option value="pdf">合併為單一 PDF</option>
+                <option value="pdf">合併為 PDF</option>
               </select>
             </div>
             <div class="form-group">
@@ -228,7 +254,7 @@
           </label>
           <label class="checkbox-label">
             <input type="checkbox" id="settingDeleteTempPdf" />
-            <span>合併 PDF 後自動刪除暫存圖片</span>
+            <span>合併 PDF 後自動刪除暫存圖片／個別分檔</span>
           </label>
           <label class="checkbox-label">
             <input type="checkbox" id="settingSkipPreview" />
@@ -259,6 +285,17 @@
       </div>
     </section>
   </main>
+
+  <!-- Cover Zoom Preview Lightbox Modal -->
+  <div id="coverPreviewModal" class="modal-backdrop" style="display:none;">
+    <div class="modal-content" id="coverModalBox">
+      <div class="modal-header">
+        <span id="coverModalTitle" class="modal-title"></span>
+        <button id="coverModalClose" class="btn btn-sm">✕ 關閉</button>
+      </div>
+      <img id="coverModalImg" src="" alt="PDF 封面預覽" />
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

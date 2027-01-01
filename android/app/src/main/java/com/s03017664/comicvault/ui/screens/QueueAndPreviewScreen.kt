@@ -8,10 +8,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
@@ -45,19 +47,26 @@ fun QueueAndPreviewScreen(
             modifier = Modifier.fillMaxSize().padding(12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(modifier = Modifier.weight(0.45f)) {
+            Box(modifier = Modifier.weight(0.47f)) {
                 QueuePane(
                     tasks = tasks,
                     activeTaskId = selectedTaskId,
                     settings = settings,
-                    onEnqueue = { text, skip -> vm.enqueueUrls(text, skip) },
+                    onEnqueue = { text, skip, outMode, batchMode, combinedName, delTemp ->
+                        vm.enqueueUrls(text, skip, outMode, batchMode, combinedName, delTemp)
+                    },
                     onClear = { vm.clearTasks() },
                     onSelectTask = { vm.selectTask(it) },
                     onRetry = { vm.retryTask(it) },
-                    onRetrySingle = { taskId, failed -> vm.retrySingleFailedImage(taskId, failed) }
+                    onRetrySingle = { taskId, failed -> vm.retrySingleFailedImage(taskId, failed) },
+                    onToggleInclude = { vm.toggleTaskIncludeInMerge(it) },
+                    onMoveTask = { from, to -> vm.moveTask(from, to) },
+                    onCombineSelected = { name, quality, delTemp ->
+                        vm.combineSelectedQueueTasks(name, quality, delTemp)
+                    }
                 )
             }
-            Box(modifier = Modifier.weight(0.55f)) {
+            Box(modifier = Modifier.weight(0.53f)) {
                 PreviewPane(
                     task = activeTask,
                     settings = settings,
@@ -94,14 +103,21 @@ fun QueueAndPreviewScreen(
                     tasks = tasks,
                     activeTaskId = selectedTaskId,
                     settings = settings,
-                    onEnqueue = { text, skip -> vm.enqueueUrls(text, skip) },
+                    onEnqueue = { text, skip, outMode, batchMode, combinedName, delTemp ->
+                        vm.enqueueUrls(text, skip, outMode, batchMode, combinedName, delTemp)
+                    },
                     onClear = { vm.clearTasks() },
                     onSelectTask = {
                         vm.selectTask(it)
                         showCompactPreview = true
                     },
                     onRetry = { vm.retryTask(it) },
-                    onRetrySingle = { taskId, failed -> vm.retrySingleFailedImage(taskId, failed) }
+                    onRetrySingle = { taskId, failed -> vm.retrySingleFailedImage(taskId, failed) },
+                    onToggleInclude = { vm.toggleTaskIncludeInMerge(it) },
+                    onMoveTask = { from, to -> vm.moveTask(from, to) },
+                    onCombineSelected = { name, quality, delTemp ->
+                        vm.combineSelectedQueueTasks(name, quality, delTemp)
+                    }
                 )
             }
         }
@@ -113,16 +129,21 @@ private fun QueuePane(
     tasks: List<DownloadTask>,
     activeTaskId: String?,
     settings: AppSettings,
-    onEnqueue: (String, Boolean) -> Unit,
+    onEnqueue: (String, Boolean, OutputMode, PdfBatchMode, String, Boolean) -> Unit,
     onClear: () -> Unit,
     onSelectTask: (String) -> Unit,
     onRetry: (String) -> Unit,
-    onRetrySingle: (String, FailedImageItem) -> Unit
+    onRetrySingle: (String, FailedImageItem) -> Unit,
+    onToggleInclude: (String) -> Unit,
+    onMoveTask: (Int, Int) -> Unit,
+    onCombineSelected: (String, PdfQualityMode, Boolean) -> Unit
 ) {
     var urlInput by remember { mutableStateOf("") }
-    var skipPreview by remember(settings.skipPreviewForBatch) {
-        mutableStateOf(settings.skipPreviewForBatch)
-    }
+    var skipPreview by remember(settings.skipPreviewForBatch) { mutableStateOf(settings.skipPreviewForBatch) }
+    var outputMode by remember(settings.outputMode) { mutableStateOf(settings.outputMode) }
+    var pdfBatchMode by remember(settings.pdfBatchMode) { mutableStateOf(settings.pdfBatchMode) }
+    var combinedPdfName by remember { mutableStateOf("ComicVault_Batch_Combined") }
+    var deleteTemp by remember(settings.deleteTempAfterPdf) { mutableStateOf(settings.deleteTempAfterPdf) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -135,10 +156,52 @@ private fun QueuePane(
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp),
-                        placeholder = { Text("貼上網頁或 Pixiv / DMM 連結...") },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
+                        placeholder = { Text("貼上多條網頁或 Pixiv / DMM 連結...") },
                         maxLines = 6
                     )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = outputMode == OutputMode.FOLDER,
+                            onClick = { outputMode = OutputMode.FOLDER },
+                            label = { Text("輸出：資料夾") }
+                        )
+                        FilterChip(
+                            selected = outputMode == OutputMode.PDF,
+                            onClick = { outputMode = OutputMode.PDF },
+                            label = { Text("輸出：PDF") }
+                        )
+                    }
+
+                    if (outputMode == OutputMode.PDF) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = pdfBatchMode == PdfBatchMode.INDIVIDUAL,
+                                onClick = { pdfBatchMode = PdfBatchMode.INDIVIDUAL },
+                                label = { Text("各自獨立 PDF", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            FilterChip(
+                                selected = pdfBatchMode == PdfBatchMode.COMBINED,
+                                onClick = { pdfBatchMode = PdfBatchMode.COMBINED },
+                                label = { Text("全部合併單一 PDF", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                        if (pdfBatchMode == PdfBatchMode.COMBINED) {
+                            OutlinedTextField(
+                                value = combinedPdfName,
+                                onValueChange = { combinedPdfName = it },
+                                label = { Text("合訂本自訂檔名") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = deleteTemp, onCheckedChange = { deleteTemp = it })
+                                Text("合併後自動刪除暫存圖片／個別分檔", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = skipPreview, onCheckedChange = { skipPreview = it })
                         Text("批次任務免預覽直接下載", style = MaterialTheme.typography.bodyMedium)
@@ -147,7 +210,7 @@ private fun QueuePane(
                         Button(
                             onClick = {
                                 if (urlInput.isNotBlank()) {
-                                    onEnqueue(urlInput, skipPreview)
+                                    onEnqueue(urlInput, skipPreview, outputMode, pdfBatchMode, combinedPdfName, deleteTemp)
                                     urlInput = ""
                                 }
                             },
@@ -157,6 +220,18 @@ private fun QueuePane(
                         }
                         OutlinedButton(onClick = onClear) { Text("清空") }
                     }
+                }
+            }
+        }
+
+        if (tasks.isNotEmpty()) {
+            item {
+                Button(
+                    onClick = { onCombineSelected(combinedPdfName, settings.pdfQualityMode, deleteTemp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                ) {
+                    Text("將已勾選連結合併為單一 PDF（含章節書籤）")
                 }
             }
         }
@@ -171,7 +246,7 @@ private fun QueuePane(
                 )
             }
         } else {
-            items(tasks, key = { it.id }) { task ->
+            itemsIndexed(tasks, key = { _, t -> t.id }) { idx, task ->
                 val isSelected = task.id == activeTaskId
                 Card(
                     modifier = Modifier.fillMaxWidth().clickable { onSelectTask(task.id) },
@@ -179,7 +254,33 @@ private fun QueuePane(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                 ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(task.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = task.includeInMerge,
+                                onCheckedChange = { onToggleInclude(task.id) }
+                            )
+                            Text(
+                                "${idx + 1}. ${task.title}",
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onMoveTask(idx, idx - 1) },
+                                enabled = idx > 0,
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.ArrowUpward, contentDescription = "上移", modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(
+                                onClick = { onMoveTask(idx, idx + 1) },
+                                enabled = idx < tasks.lastIndex,
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.ArrowDownward, contentDescription = "下移", modifier = Modifier.size(16.dp))
+                            }
+                        }
                         Text(
                             task.url,
                             style = MaterialTheme.typography.bodySmall,

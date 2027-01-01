@@ -36,10 +36,11 @@ from .history_backup import (
 )
 from .parser.extractor import extract_images_from_url
 from .pdf_merger import (
-    get_cached_cover_for_pdf,
     inspect_pdf,
+    merge_batch_chapters_to_single_pdf,
     merge_images_to_pdf,
     merge_pdfs_with_bookmarks,
+    render_pdf_thumbnail,
 )
 from .session_manager import PRESET_LOGIN_SITES, session_manager
 
@@ -78,11 +79,20 @@ class ConnectionHub:
 
 hub = ConnectionHub()
 TASKS: dict[str, dict[str, Any]] = {}
+TASK_ORDER: list[str] = []
+
+
+def ordered_tasks() -> list[dict[str, Any]]:
+    return [TASKS[tid] for tid in TASK_ORDER if tid in TASKS]
 
 
 class EnqueueRequest(BaseModel):
     urls: list[str]
     skip_preview: bool | None = None
+    output_mode: str | None = None
+    pdf_batch_mode: str | None = None  # "individual" | "combined"
+    combined_pdf_name: str | None = None
+    delete_temp_after_pdf: bool | None = None
 
 
 class DownloadConfirmRequest(BaseModel):
@@ -90,6 +100,21 @@ class DownloadConfirmRequest(BaseModel):
     selected_urls: list[str] | None = None
     output_mode: str | None = None
     pdf_quality_mode: str | None = None
+
+
+class ReorderTasksRequest(BaseModel):
+    task_ids: list[str]
+
+
+class ToggleTaskIncludeRequest(BaseModel):
+    include_in_merge: bool
+
+
+class CombineTasksRequest(BaseModel):
+    task_ids: list[str]
+    output_name: str
+    pdf_quality_mode: str | None = None
+    delete_temp_files: bool = False
 
 
 class RetrySingleImageRequest(BaseModel):
@@ -169,6 +194,22 @@ async def api_pick_folder() -> dict[str, str]:
 
     folder = await asyncio.to_thread(_pick)
     return {"path": folder}
+
+
+@app.get("/api/pdf/thumbnail")
+async def api_pdf_thumbnail(
+    path: str = Query(...),
+    size: str = Query("thumb"),
+) -> Response:
+    """Renders & caches first page of a PDF via PyMuPDF (thumb or large preview)."""
+    thumb = await asyncio.to_thread(render_pdf_thumbnail, path, size)
+    if thumb and thumb.exists():
+        return FileResponse(
+            str(thumb),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+    raise HTTPException(status_code=404, detail="無法產生 PDF 封面縮圖")
 
 
 @app.post("/api/pdf-toolbox/pick-files")
@@ -258,14 +299,89 @@ async def api_delete_cookie(domain: str = Query(...)) -> dict[str, str]:
 
 @app.get("/api/tasks")
 async def api_list_tasks() -> list[dict[str, Any]]:
-    return list(TASKS.values())
+    return ordered_tasks()
 
 
 @app.delete("/api/tasks")
 async def api_clear_tasks() -> dict[str, str]:
     TASKS.clear()
+    TASK_ORDER.clear()
     await hub.broadcast({"type": "tasks_updated", "tasks": []})
     return {"status": "cleared"}
+
+
+@app.post("/api/tasks/reorder")
+async def api_reorder_tasks(req: ReorderTasksRequest) -> list[dict[str, Any]]:
+    valid = [tid for tid in req.task_ids if tid in TASKS]
+    remaining = [tid for tid in TASK_ORDER if tid not in valid and tid in TASKS]
+    TASK_ORDER[:] = valid + remaining
+    tasks = ordered_tasks()
+    await hub.broadcast({"type": "tasks_updated", "tasks": tasks})
+    return tasks
+
+
+@app.patch("/api/tasks/{task_id}/include")
+async def api_toggle_task_include(task_id: str, req: ToggleTaskIncludeRequest) -> dict[str, Any]:
+    task = TASKS.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="找不到指定任務")
+    task["include_in_merge"] = req.include_in_merge
+    await hub.broadcast({"type": "task_update", "task": task})
+    return task
+
+
+@app.post("/api/tasks/combine-pdf")
+async def api_combine_tasks_pdf(req: CombineTasksRequest) -> dict[str, Any]:
+    """Combines selected downloaded queue tasks in exact order into one single PDF with chapter bookmarks."""
+    settings = load_settings()
+    target_ids = [tid for tid in req.task_ids if tid in TASKS]
+    if not target_ids:
+        raise HTTPException(status_code=400, detail="請至少勾選一個已完成下載的任務。")
+
+    chapters: list[dict[str, Any]] = []
+    for tid in target_ids:
+        t = TASKS[tid]
+        if t.get("downloaded_files") or (t.get("output_path", "").lower().endswith(".pdf")):
+            chapters.append(
+                {
+                    "title": t.get("title") or t.get("url") or tid,
+                    "image_paths": t.get("downloaded_files") or [],
+                    "pdf_path": t.get("output_path") if t.get("output_path", "").lower().endswith(".pdf") else "",
+                }
+            )
+
+    if not chapters:
+        raise HTTPException(status_code=400, detail="勾選的任務尚未下載完成，請先完成下載或重試失敗連結。")
+
+    out_dir = Path(settings.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clean_name = sanitize_folder_name(req.output_name or "ComicVault_Batch_Combined")
+    if not clean_name.lower().endswith(".pdf"):
+        clean_name += ".pdf"
+    output_pdf_path = str(out_dir / clean_name)
+
+    try:
+        result = await asyncio.to_thread(
+            merge_batch_chapters_to_single_pdf,
+            chapters,
+            output_pdf_path,
+            req.pdf_quality_mode or settings.pdf_quality_mode,
+            settings.pdf_optimized_width,
+            req.delete_temp_files,
+        )
+        add_history_record(
+            url=f"local://batch-combined/{clean_name}",
+            title=Path(clean_name).stem,
+            image_count=result["page_count"],
+            output_path=result["output_path"],
+            output_mode="pdf",
+            page_count=result["page_count"],
+            file_size=result["file_size"],
+        )
+        await hub.broadcast({"type": "batch_combined", "result": result})
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/tasks/enqueue")
@@ -276,6 +392,14 @@ async def api_enqueue_tasks(req: EnqueueRequest) -> list[dict[str, Any]]:
         req.skip_preview
         if req.skip_preview is not None
         else settings.skip_preview_for_batch
+    )
+    output_mode = req.output_mode or settings.output_mode
+    pdf_batch_mode = req.pdf_batch_mode or settings.pdf_batch_mode
+    combined_name = (req.combined_pdf_name or "ComicVault_Batch_Combined").strip()
+    delete_temp = (
+        req.delete_temp_after_pdf
+        if req.delete_temp_after_pdf is not None
+        else settings.delete_temp_after_pdf
     )
 
     created: list[dict[str, Any]] = []
@@ -291,8 +415,10 @@ async def api_enqueue_tasks(req: EnqueueRequest) -> list[dict[str, Any]]:
             "status": "queued",
             "already_downloaded": url in history_urls,
             "skip_preview": skip_preview,
+            "include_in_merge": True,
             "pages_crawled": 0,
             "images": [],
+            "downloaded_files": [],
             "failed_items": [],
             "target_dir": "",
             "cookie_header": "",
@@ -304,22 +430,84 @@ async def api_enqueue_tasks(req: EnqueueRequest) -> list[dict[str, Any]]:
             "error": "",
         }
         TASKS[task_id] = task
+        TASK_ORDER.append(task_id)
         created.append(task)
 
-    await hub.broadcast({"type": "tasks_updated", "tasks": list(TASKS.values())})
-    asyncio.create_task(_process_queued_tasks([t["id"] for t in created]))
+    await hub.broadcast({"type": "tasks_updated", "tasks": ordered_tasks()})
+    asyncio.create_task(
+        _process_queued_tasks(
+            [t["id"] for t in created],
+            output_mode=output_mode,
+            pdf_batch_mode=pdf_batch_mode,
+            combined_name=combined_name,
+            delete_temp=delete_temp,
+        )
+    )
     return created
 
 
-async def _process_queued_tasks(task_ids: list[str]) -> None:
+async def _process_queued_tasks(
+    task_ids: list[str],
+    output_mode: str = "folder",
+    pdf_batch_mode: str = "individual",
+    combined_name: str = "ComicVault_Batch_Combined",
+    delete_temp: bool = False,
+) -> None:
     settings = load_settings()
+    combine_after = output_mode == "pdf" and pdf_batch_mode == "combined"
+
     for task_id in task_ids:
         task = TASKS.get(task_id)
         if not task:
             continue
         await _parse_single_task(task, settings)
         if task["status"] == "ready_preview" and task.get("skip_preview"):
-            await _download_single_task(task, settings)
+            # When combining into one PDF at the end, download images first without individual PDF merge
+            dl_mode = "folder" if combine_after else output_mode
+            await _download_single_task(task, settings, override_output_mode=dl_mode)
+
+    # Auto-combine if all batch tasks succeeded and skip_preview was enabled
+    if combine_after and task_ids:
+        ready_tasks = [
+            TASKS[tid]
+            for tid in task_ids
+            if tid in TASKS and TASKS[tid].get("include_in_merge", True) and TASKS[tid].get("status") == "done"
+        ]
+        all_done = len(ready_tasks) == len([tid for tid in task_ids if tid in TASKS and TASKS[tid].get("include_in_merge", True)])
+        if ready_tasks and all_done:
+            out_dir = Path(settings.output_dir)
+            clean_name = sanitize_folder_name(combined_name or "ComicVault_Batch_Combined")
+            if not clean_name.lower().endswith(".pdf"):
+                clean_name += ".pdf"
+            chapters = [
+                {
+                    "title": t["title"],
+                    "image_paths": t.get("downloaded_files") or [],
+                    "pdf_path": t.get("output_path") if t.get("output_path", "").lower().endswith(".pdf") else "",
+                }
+                for t in ready_tasks
+            ]
+            try:
+                result = await asyncio.to_thread(
+                    merge_batch_chapters_to_single_pdf,
+                    chapters,
+                    str(out_dir / clean_name),
+                    settings.pdf_quality_mode,
+                    settings.pdf_optimized_width,
+                    delete_temp,
+                )
+                add_history_record(
+                    url=f"local://batch-combined/{clean_name}",
+                    title=Path(clean_name).stem,
+                    image_count=result["page_count"],
+                    output_path=result["output_path"],
+                    output_mode="pdf",
+                    page_count=result["page_count"],
+                    file_size=result["file_size"],
+                )
+                await hub.broadcast({"type": "batch_combined", "result": result})
+            except Exception as exc:
+                await hub.broadcast({"type": "batch_combine_error", "error": str(exc)})
 
 
 async def _parse_single_task(task: dict[str, Any], settings: AppSettings) -> None:
@@ -382,6 +570,7 @@ async def _download_single_task(
             on_progress=on_prog,
         )
         task["target_dir"] = dl["target_dir"]
+        task["downloaded_files"] = dl["downloaded_files"]
         task["failed_items"] = dl["failed_items"]
 
         output_mode = override_output_mode or settings.output_mode
@@ -452,9 +641,10 @@ async def api_retry_task(task_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="找不到指定任務")
     settings = load_settings()
     if task.get("images"):
-        asyncio.create_task(_download_single_task(task, settings))
+        dl_mode = "folder" if (settings.output_mode == "pdf" and settings.pdf_batch_mode == "combined") else settings.output_mode
+        asyncio.create_task(_download_single_task(task, settings, override_output_mode=dl_mode))
     else:
-        asyncio.create_task(_process_queued_tasks([task_id]))
+        asyncio.create_task(_process_queued_tasks([task_id], output_mode=settings.output_mode, pdf_batch_mode=settings.pdf_batch_mode))
     return {"status": "retrying", "task_id": task_id}
 
 
@@ -476,7 +666,12 @@ async def api_retry_single_image(task_id: str, req: RetrySingleImageRequest) -> 
     )
     if saved:
         task["failed_items"] = [f for f in task.get("failed_items", []) if f["index"] != req.index]
-        task["success_count"] = int(task.get("success_count", 0)) + 1
+        files = list(task.get("downloaded_files") or [])
+        if saved not in files:
+            files.append(saved)
+            files.sort()
+        task["downloaded_files"] = files
+        task["success_count"] = len(files)
         task["fail_count"] = len(task["failed_items"])
         await hub.broadcast({"type": "task_update", "task": task})
         return {"status": "ok", "saved_path": saved}
@@ -511,7 +706,6 @@ async def api_proxy_image(
 
 @app.get("/api/bookshelf")
 async def api_get_bookshelf() -> list[dict[str, Any]]:
-    """Returns downloaded PDFs & history items with page count, size, and cover availability."""
     settings = load_settings()
     records = load_history()
     seen_paths: set[str] = set()
@@ -548,7 +742,6 @@ async def api_get_bookshelf() -> list[dict[str, Any]]:
                 }
             )
 
-    # Also scan output_dir for any local PDFs not yet in history
     out_dir = Path(settings.output_dir)
     if out_dir.exists():
         for pdf_file in sorted(out_dir.glob("*.pdf"), key=lambda x: x.stat().st_mtime, reverse=True):
@@ -571,7 +764,7 @@ async def api_get_bookshelf() -> list[dict[str, Any]]:
 
 @app.get("/api/bookshelf/cover")
 async def api_bookshelf_cover(path: str = Query(...)) -> Response:
-    cover = await asyncio.to_thread(get_cached_cover_for_pdf, path)
+    cover = await asyncio.to_thread(render_pdf_thumbnail, path, "thumb")
     if cover and cover.exists():
         return FileResponse(str(cover), media_type="image/jpeg")
     raise HTTPException(status_code=404, detail="無封面縮圖")

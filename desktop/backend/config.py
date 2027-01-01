@@ -5,7 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 APP_NAME = "ComicVault"
-APP_VERSION = "v1.1.0"
+APP_VERSION = "v1.2.0"
 
 DESKTOP_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = DESKTOP_ROOT / "data"
@@ -26,6 +26,7 @@ DEFAULT_USER_AGENT = (
 class AppSettings(BaseModel):
     output_dir: str = Field(default_factory=lambda: str(DEFAULT_DOWNLOAD_DIR))
     output_mode: str = "folder"  # "folder" | "pdf"
+    pdf_batch_mode: str = "individual"  # "individual" | "combined"
     pdf_quality_mode: str = "lossless"  # "lossless" | "optimized"
     pdf_optimized_width: int = 1600
     concurrency: int = Field(default=3, ge=1, le=6)

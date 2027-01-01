@@ -3,7 +3,7 @@ package com.s03017664.comicvault.data
 import kotlinx.serialization.Serializable
 
 const val APP_NAME = "ComicVault"
-const val APP_VERSION = "v1.1.0"
+const val APP_VERSION = "v1.2.0"
 const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
@@ -11,6 +11,12 @@ const val DEFAULT_USER_AGENT =
 enum class OutputMode {
     FOLDER,
     PDF
+}
+
+@Serializable
+enum class PdfBatchMode {
+    INDIVIDUAL,
+    COMBINED
 }
 
 @Serializable
@@ -30,6 +36,7 @@ enum class DarkModePref {
 data class AppSettings(
     val safTreeUri: String = "",
     val outputMode: OutputMode = OutputMode.FOLDER,
+    val pdfBatchMode: PdfBatchMode = PdfBatchMode.INDIVIDUAL,
     val pdfQualityMode: PdfQualityMode = PdfQualityMode.LOSSLESS,
     val concurrency: Int = 3,
     val createSubfolder: Boolean = true,
@@ -77,8 +84,10 @@ data class DownloadTask(
     val status: TaskStatus = TaskStatus.QUEUED,
     val alreadyDownloaded: Boolean = false,
     val skipPreview: Boolean = false,
+    val includeInMerge: Boolean = true,
     val pagesCrawled: Int = 0,
     val images: List<ImageItem> = emptyList(),
+    val cachedImagePaths: List<String> = emptyList(),
     val failedItems: List<FailedImageItem> = emptyList(),
     val progressCurrent: Int = 0,
     val progressTotal: Int = 0,

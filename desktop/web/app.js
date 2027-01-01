@@ -4,7 +4,7 @@ const state = {
   settings: null,
   bookshelf: [],
   selectedShelfPaths: new Set(),
-  toolboxFiles: [], // [{path, name, page_count, file_size}]
+  toolboxFiles: [],
   dragIndex: null,
 };
 
@@ -32,6 +32,25 @@ function formatBytes(bytes) {
     idx++;
   }
   return `${v.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+function syncPdfBatchPanelVisibility() {
+  const isPdf = $('quickOutputMode').value === 'pdf';
+  $('pdfBatchModePanel').style.display = isPdf ? 'block' : 'none';
+  const isCombined = isPdf && $('quickPdfBatchMode').value === 'combined';
+  $('combinedPdfOptions').style.display = isCombined ? 'block' : 'none';
+  $('queueCombineBar').style.display = state.tasks.length > 0 ? 'block' : 'none';
+}
+
+function openCoverModal(pdfPath, title) {
+  $('coverModalTitle').textContent = title || 'PDF 封面預覽';
+  $('coverModalImg').src = `/api/pdf/thumbnail?path=${encodeURIComponent(pdfPath)}&size=large`;
+  $('coverPreviewModal').style.display = 'flex';
+}
+
+function closeCoverModal() {
+  $('coverPreviewModal').style.display = 'none';
+  $('coverModalImg').src = '';
 }
 
 function switchTab(tabName) {
@@ -72,6 +91,11 @@ function connectWebSocket() {
         else state.tasks.push(msg.task);
         renderTasks();
         if (state.activeTaskId === msg.task.id) renderPreview(msg.task);
+      } else if (msg.type === 'batch_combined' && msg.result) {
+        $('batchCombineStatus').textContent =
+          `✅ 合訂本合併成功！共 ${msg.result.page_count} 頁（${msg.result.bookmarks.length} 個章節書籤）→ ${msg.result.output_path}`;
+      } else if (msg.type === 'batch_combine_error') {
+        $('batchCombineStatus').textContent = `❌ 合訂本合併失敗：${msg.error}`;
       }
     } catch (_) {}
   };
@@ -90,16 +114,18 @@ const STATUS_LABELS = {
 
 function renderTasks() {
   $('queueCountBadge').textContent = String(state.tasks.length);
+  $('queueCombineBar').style.display = state.tasks.length > 0 ? 'block' : 'none';
   const container = $('taskList');
   if (!state.tasks.length) {
     container.innerHTML = '<p class="empty-hint">尚未加入任務。請在上方貼上網址並開始解析。</p>';
     return;
   }
 
-  container.innerHTML = state.tasks.map((t) => {
+  container.innerHTML = state.tasks.map((t, idx) => {
     const pct = t.progress_total > 0 ? Math.round((t.progress_current / t.progress_total) * 100) : 0;
     const activeCls = t.id === state.activeTaskId ? 'active' : '';
     const statusCls = t.status === 'done' ? 'badge-ok' : t.status === 'error' ? 'badge-err' : '';
+    const checked = t.include_in_merge !== false ? 'checked' : '';
     const failedHtml = (t.failed_items && t.failed_items.length)
       ? `<div class="failed-box">
           <div style="font-size:12px;font-weight:600;color:var(--danger);">失敗圖片（${t.failed_items.length} 張，可單張補抓）：</div>
@@ -114,7 +140,14 @@ function renderTasks() {
 
     return `
       <div class="task-item ${activeCls}" data-task-id="${t.id}">
-        <div class="task-title">${escapeHtml(t.title || t.url)}</div>
+        <div class="task-top-row">
+          <input type="checkbox" class="task-include-chk" data-task-id="${t.id}" ${checked} title="納入合訂本 PDF" />
+          <div class="task-title">${idx + 1}. ${escapeHtml(t.title || t.url)}</div>
+          <div class="task-reorder-btns">
+            <button class="btn btn-sm task-up-btn" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+            <button class="btn btn-sm task-down-btn" data-idx="${idx}" ${idx === state.tasks.length - 1 ? 'disabled' : ''}>↓</button>
+          </div>
+        </div>
         <div class="task-url">${escapeHtml(t.url)}</div>
         <div class="task-meta">
           <span class="badge ${statusCls}">${STATUS_LABELS[t.status] || t.status}</span>
@@ -134,11 +167,49 @@ function renderTasks() {
 
   container.querySelectorAll('.task-item').forEach((el) => {
     el.addEventListener('click', (e) => {
-      if (e.target.classList.contains('retry-btn') || e.target.classList.contains('retry-single-btn')) return;
+      if (
+        e.target.classList.contains('retry-btn') ||
+        e.target.classList.contains('retry-single-btn') ||
+        e.target.classList.contains('task-include-chk') ||
+        e.target.classList.contains('task-up-btn') ||
+        e.target.classList.contains('task-down-btn')
+      ) return;
       state.activeTaskId = el.dataset.taskId;
       const task = state.tasks.find((t) => t.id === state.activeTaskId);
       renderTasks();
       if (task) renderPreview(task);
+    });
+  });
+
+  container.querySelectorAll('.task-include-chk').forEach((chk) => {
+    chk.addEventListener('change', async (e) => {
+      e.stopPropagation();
+      await api(`/api/tasks/${chk.dataset.taskId}/include`, {
+        method: 'PATCH',
+        body: JSON.stringify({ include_in_merge: chk.checked }),
+      });
+    });
+  });
+
+  container.querySelectorAll('.task-up-btn').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const i = Number(btn.dataset.idx);
+      if (i <= 0) return;
+      const ids = state.tasks.map((t) => t.id);
+      [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]];
+      await api('/api/tasks/reorder', { method: 'POST', body: JSON.stringify({ task_ids: ids }) });
+    });
+  });
+
+  container.querySelectorAll('.task-down-btn').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const i = Number(btn.dataset.idx);
+      if (i >= state.tasks.length - 1) return;
+      const ids = state.tasks.map((t) => t.id);
+      [ids[i + 1], ids[i]] = [ids[i], ids[i + 1]];
+      await api('/api/tasks/reorder', { method: 'POST', body: JSON.stringify({ task_ids: ids }) });
     });
   });
 
@@ -217,20 +288,34 @@ function renderToolbox() {
     list.innerHTML = '<p class="empty-hint">尚未加入任何 PDF。請點擊上方「選取本機 PDF」，或從「歷史／書架」直接勾選送入。</p>';
     return;
   }
-  list.innerHTML = state.toolboxFiles.map((f, idx) => `
-    <div class="toolbox-item" draggable="true" data-idx="${idx}">
-      <div class="toolbox-order">${idx + 1}</div>
-      <div class="toolbox-info">
-        <div class="toolbox-name">${escapeHtml(f.name)}</div>
-        <div class="toolbox-sub">${f.page_count} 頁 · ${formatBytes(f.file_size)} · ${escapeHtml(f.path)}</div>
+  list.innerHTML = state.toolboxFiles.map((f, idx) => {
+    const thumbUrl = `/api/pdf/thumbnail?path=${encodeURIComponent(f.path)}&size=thumb`;
+    return `
+      <div class="toolbox-item" draggable="true" data-idx="${idx}">
+        <div class="toolbox-order">${idx + 1}</div>
+        <div class="toolbox-thumb-wrap" data-path="${escapeHtml(f.path)}" data-name="${escapeHtml(f.name)}" title="點擊放大預覽封面">
+          <img src="${thumbUrl}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" alt="封面" />
+          <span class="toolbox-thumb-fallback" style="display:none;">PDF</span>
+        </div>
+        <div class="toolbox-info">
+          <div class="toolbox-name">${escapeHtml(f.name)}</div>
+          <div class="toolbox-sub">${f.page_count} 頁 · ${formatBytes(f.file_size)} · ${escapeHtml(f.path)}</div>
+        </div>
+        <div class="toolbox-btns">
+          <button class="btn btn-sm tb-up" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+          <button class="btn btn-sm tb-down" data-idx="${idx}" ${idx === state.toolboxFiles.length - 1 ? 'disabled' : ''}>↓</button>
+          <button class="btn btn-sm tb-del" data-idx="${idx}">✕</button>
+        </div>
       </div>
-      <div class="toolbox-btns">
-        <button class="btn btn-sm tb-up" data-idx="${idx}" ${idx === 0 ? 'disabled' : ''}>↑</button>
-        <button class="btn btn-sm tb-down" data-idx="${idx}" ${idx === state.toolboxFiles.length - 1 ? 'disabled' : ''}>↓</button>
-        <button class="btn btn-sm tb-del" data-idx="${idx}">✕</button>
-      </div>
-    </div>
-  `).join('');
+    `;
+  }).join('');
+
+  list.querySelectorAll('.toolbox-thumb-wrap').forEach((wrap) => {
+    wrap.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCoverModal(wrap.dataset.path, wrap.dataset.name);
+    });
+  });
 
   list.querySelectorAll('.toolbox-item').forEach((item) => {
     item.addEventListener('dragstart', () => {
@@ -288,7 +373,7 @@ async function loadBookshelf() {
   grid.innerHTML = items.map((item, idx) => {
     const isSelected = state.selectedShelfPaths.has(item.output_path);
     const coverUrl = item.is_pdf
-      ? `/api/bookshelf/cover?path=${encodeURIComponent(item.output_path)}`
+      ? `/api/pdf/thumbnail?path=${encodeURIComponent(item.output_path)}&size=thumb`
       : '';
     return `
       <div class="shelf-card ${isSelected ? 'selected' : ''}" data-idx="${idx}">
@@ -298,7 +383,7 @@ async function loadBookshelf() {
               <input type="checkbox" class="shelf-check" data-path="${escapeHtml(item.output_path)}" ${isSelected ? 'checked' : ''} />
               <span>選取合併</span>
             </label>
-            <img src="${coverUrl}" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" alt="cover" />
+            <img src="${coverUrl}" style="cursor:zoom-in;" class="shelf-cover-img" data-path="${escapeHtml(item.output_path)}" data-title="${escapeHtml(item.title)}" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" alt="cover" />
             <span class="shelf-cover-placeholder" style="display:none;">PDF 檔案</span>
           ` : '<span class="shelf-cover-placeholder">圖片資料夾</span>'}
         </div>
@@ -312,6 +397,10 @@ async function loadBookshelf() {
       </div>
     `;
   }).join('');
+
+  grid.querySelectorAll('.shelf-cover-img').forEach((img) => {
+    img.addEventListener('click', () => openCoverModal(img.dataset.path, img.dataset.title));
+  });
 
   grid.querySelectorAll('.shelf-check').forEach((chk) => {
     chk.addEventListener('change', () => {
@@ -359,6 +448,7 @@ async function loadSettings() {
   $('settingOutputDir').value = s.output_dir;
   $('settingOutputMode').value = s.output_mode;
   $('quickOutputMode').value = s.output_mode;
+  $('quickPdfBatchMode').value = s.pdf_batch_mode || 'individual';
   $('settingPdfQuality').value = s.pdf_quality_mode || 'lossless';
   $('quickPdfQuality').value = s.pdf_quality_mode || 'lossless';
   $('settingConcurrency').value = s.concurrency || 3;
@@ -368,8 +458,10 @@ async function loadSettings() {
   $('settingMinH').value = s.min_image_height;
   $('settingCreateSubfolder').checked = s.create_subfolder;
   $('settingDeleteTempPdf').checked = s.delete_temp_after_pdf;
+  $('batchDeleteTempCheck').checked = s.delete_temp_after_pdf;
   $('settingSkipPreview').checked = s.skip_preview_for_batch;
   $('skipPreviewCheck').checked = s.skip_preview_for_batch;
+  syncPdfBatchPanelVisibility();
 }
 
 async function loadCookies() {
@@ -401,6 +493,17 @@ function escapeHtml(str) {
 }
 
 async function bindEvents() {
+  $('coverModalClose').addEventListener('click', closeCoverModal);
+  $('coverPreviewModal').addEventListener('click', (e) => {
+    if (e.target.id === 'coverPreviewModal') closeCoverModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeCoverModal();
+  });
+
+  $('quickOutputMode').addEventListener('change', syncPdfBatchPanelVisibility);
+  $('quickPdfBatchMode').addEventListener('change', syncPdfBatchPanelVisibility);
+
   $('themeToggleBtn').addEventListener('click', async () => {
     const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
     applyTheme(next);
@@ -415,20 +518,57 @@ async function bindEvents() {
     if (!lines.length) return;
     if (state.settings) {
       state.settings.output_mode = $('quickOutputMode').value;
+      state.settings.pdf_batch_mode = $('quickPdfBatchMode').value;
       state.settings.pdf_quality_mode = $('quickPdfQuality').value;
+      state.settings.delete_temp_after_pdf = $('batchDeleteTempCheck').checked;
       await api('/api/settings', { method: 'PUT', body: JSON.stringify(state.settings) });
     }
+    $('batchCombineStatus').textContent = '';
     const created = await api('/api/tasks/enqueue', {
       method: 'POST',
-      body: JSON.stringify({ urls: lines, skip_preview: $('skipPreviewCheck').checked }),
+      body: JSON.stringify({
+        urls: lines,
+        skip_preview: $('skipPreviewCheck').checked,
+        output_mode: $('quickOutputMode').value,
+        pdf_batch_mode: $('quickPdfBatchMode').value,
+        combined_pdf_name: $('combinedPdfNameInput').value.trim() || 'ComicVault_Batch_Combined',
+        delete_temp_after_pdf: $('batchDeleteTempCheck').checked,
+      }),
     });
     if (created.length && !state.activeTaskId) state.activeTaskId = created[0].id;
     $('urlInput').value = '';
   });
 
+  $('combineQueuePdfBtn').addEventListener('click', async () => {
+    const selectedIds = state.tasks
+      .filter((t) => t.include_in_merge !== false)
+      .map((t) => t.id);
+    if (!selectedIds.length) {
+      alert('請至少勾選一條已下載完成的連結。');
+      return;
+    }
+    $('batchCombineStatus').textContent = '正在將已勾選連結依序合併為單一 PDF（含章節書籤）...';
+    try {
+      const res = await api('/api/tasks/combine-pdf', {
+        method: 'POST',
+        body: JSON.stringify({
+          task_ids: selectedIds,
+          output_name: $('combinedPdfNameInput').value.trim() || 'ComicVault_Batch_Combined',
+          pdf_quality_mode: $('quickPdfQuality').value,
+          delete_temp_files: $('batchDeleteTempCheck').checked,
+        }),
+      });
+      $('batchCombineStatus').textContent =
+        `✅ 合訂本合併完成！共 ${res.page_count} 頁（${res.bookmarks.length} 個章節書籤）→ ${res.output_path}`;
+    } catch (e) {
+      $('batchCombineStatus').textContent = `❌ 合併失敗：${e.message}`;
+    }
+  });
+
   $('clearTasksBtn').addEventListener('click', async () => {
     await api('/api/tasks', { method: 'DELETE' });
     state.activeTaskId = null;
+    $('batchCombineStatus').textContent = '';
     $('previewToolbar').style.display = 'none';
     $('previewGrid').innerHTML = '<p class="empty-hint">已清空佇列。</p>';
   });
@@ -579,6 +719,7 @@ async function bindEvents() {
       ...state.settings,
       output_dir: $('settingOutputDir').value.trim(),
       output_mode: $('settingOutputMode').value,
+      pdf_batch_mode: $('quickPdfBatchMode').value,
       pdf_quality_mode: $('settingPdfQuality').value,
       concurrency: Math.max(1, Math.min(6, Number($('settingConcurrency').value) || 3)),
       max_pages: Number($('settingMaxPages').value) || 10,
@@ -593,6 +734,8 @@ async function bindEvents() {
     $('quickOutputMode').value = state.settings.output_mode;
     $('quickPdfQuality').value = state.settings.pdf_quality_mode;
     $('skipPreviewCheck').checked = state.settings.skip_preview_for_batch;
+    $('batchDeleteTempCheck').checked = state.settings.delete_temp_after_pdf;
+    syncPdfBatchPanelVisibility();
     $('settingsStatus').textContent = '已儲存設定！';
     setTimeout(() => ($('settingsStatus').textContent = ''), 2500);
   });
@@ -603,7 +746,7 @@ async function bindEvents() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ComicVault-v1.1.0-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ComicVault-v1.2.0-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     $('backupStatus').textContent = '已匯出備份檔案！';
   });

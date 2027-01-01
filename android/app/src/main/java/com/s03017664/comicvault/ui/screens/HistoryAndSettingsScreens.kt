@@ -338,7 +338,7 @@ fun SettingsScreen(vm: MainViewModel) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { exportBackupLauncher.launch("ComicVault-v1.1.0-backup.json") },
+                            onClick = { exportBackupLauncher.launch("ComicVault-v1.2.0-backup.json") },
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("匯出備份")
