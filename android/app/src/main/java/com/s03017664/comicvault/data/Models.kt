@@ -3,7 +3,7 @@ package com.s03017664.comicvault.data
 import kotlinx.serialization.Serializable
 
 const val APP_NAME = "ComicVault"
-const val APP_VERSION = "v1.2.2"
+const val APP_VERSION = "v1.2.3"
 const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
@@ -41,7 +41,7 @@ data class AppSettings(
     val concurrency: Int = 3,
     val createSubfolder: Boolean = true,
     val deleteTempAfterPdf: Boolean = false,
-    val maxPages: Int = 30,
+    val maxPages: Int = 50,
     val requestDelaySec: Float = 1.5f,
     val minImageWidth: Int = 300,
     val minImageHeight: Int = 300,

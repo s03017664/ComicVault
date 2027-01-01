@@ -777,7 +777,7 @@ async function bindEvents() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ComicVault-v1.2.2-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ComicVault-v1.2.3-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     $('backupStatus').textContent = '已匯出備份檔案！';
   });

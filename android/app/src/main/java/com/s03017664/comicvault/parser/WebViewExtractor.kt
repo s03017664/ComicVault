@@ -92,8 +92,33 @@ class WebViewExtractor(
         var pagesCrawled = 0
         var pagesTotalHint = 0
 
+        suspend fun collectCurrentPage(sourcePageUrl: String): Pair<Int, Set<String>> {
+            autoScrollToBottom(webView)
+            val rawExtract = evalJs(webView, DOM_EXTRACT_JS)
+            val pageData = parseExtractedPage(rawExtract)
+            if (title.isBlank() && pageData.title.isNotBlank()) {
+                title = pageData.title
+            }
+            val currentSet = mutableSetOf<String>()
+            var newAdded = 0
+            pageData.images.forEach { raw ->
+                currentSet.add(raw.url)
+                if (seenImgUrls.add(raw.url)) {
+                    newAdded++
+                    val tooSmall = (raw.width in 1 until minWidth) || (raw.height in 1 until minHeight)
+                    collected.add(
+                        raw.copy(
+                            index = collected.size + 1,
+                            referer = sourcePageUrl,
+                            selected = !tooSmall
+                        )
+                    )
+                }
+            }
+            return newAdded to currentSet
+        }
+
         try {
-            // Mode A: Explicit {page} template URLs as a single comic task
             if (explicitPageUrls.isNotEmpty()) {
                 val totalTarget = explicitPageUrls.size
                 pagesTotalHint = totalTarget
@@ -101,28 +126,7 @@ class WebViewExtractor(
                     val pageNum = idx + 1
                     pagesCrawled = pageNum
                     loadUrlAndWait(webView, targetUrl)
-                    autoScrollToBottom(webView)
-
-                    val rawExtract = evalJs(webView, DOM_EXTRACT_JS)
-                    val pageData = parseExtractedPage(rawExtract)
-                    if (title.isBlank() && pageData.title.isNotBlank()) {
-                        title = pageData.title
-                    }
-
-                    var newAdded = 0
-                    pageData.images.forEach { raw ->
-                        if (seenImgUrls.add(raw.url)) {
-                            newAdded++
-                            val tooSmall = (raw.width in 1 until minWidth) || (raw.height in 1 until minHeight)
-                            collected.add(
-                                raw.copy(
-                                    index = collected.size + 1,
-                                    referer = targetUrl,
-                                    selected = !tooSmall
-                                )
-                            )
-                        }
-                    }
+                    val (newAdded, _) = collectCurrentPage(targetUrl)
                     Log.d("Pagination", "正在抓取第 $pageNum/$totalTarget 頁: $targetUrl，本頁新增 $newAdded 張，累計 ${collected.size} 張圖")
                     onParseProgress(pageNum, totalTarget, collected.size)
                     if (pageNum < totalTarget && requestDelaySec > 0f) {
@@ -130,69 +134,49 @@ class WebViewExtractor(
                     }
                 }
             } else {
-                // Mode B: Automatic multi-page detection (including .../{num}?id=... pattern)
-                val visitedUrls = mutableSetOf<String>()
-                val knownPageUrls = mutableMapOf<Int, String>()
-                var patternPrefix: String? = null
-                var patternSuffix: String? = null
-                var consecutiveNoNew = 0
-
+                // Automatic Page 1 -> Total Pages & URL Template Inference -> Direct Full Crawl
                 loadUrlAndWait(webView, startUrl)
+                val page1Url = webView.url?.takeIf { it.isNotBlank() } ?: startUrl
+                val (newP1, prevImgSetInit) = collectCurrentPage(page1Url)
+                var prevImgSet = prevImgSetInit
 
-                while (pagesCrawled < maxPages) {
-                    val currentUrl = webView.url?.takeIf { it.isNotBlank() } ?: startUrl
-                    visitedUrls.add(currentUrl)
-                    pagesCrawled++
-
-                    autoScrollToBottom(webView)
-
-                    val planObj = parseJsonObject(evalJs(webView, DETECT_PAGINATION_PLAN_JS))
-                    val detTotal = planObj.optInt("totalPages", 0)
-                    if (detTotal > pagesTotalHint) pagesTotalHint = detTotal
-                    val pPrefix = planObj.optString("patternPrefix", "")
-                    if (pPrefix.isNotBlank() && patternPrefix == null) {
-                        patternPrefix = pPrefix
-                        patternSuffix = planObj.optString("patternSuffix", "")
+                val planObj = parseJsonObject(evalJs(webView, DETECT_PAGINATION_PLAN_JS))
+                pagesTotalHint = planObj.optInt("totalPages", 0)
+                val patternPrefix = planObj.optString("patternPrefix", "").ifBlank { null }
+                val patternSuffix = planObj.optString("patternSuffix", "")
+                val knownPageUrls = mutableMapOf<Int, String>()
+                val pageUrlsJson = planObj.optJSONObject("pageUrls")
+                if (pageUrlsJson != null) {
+                    val keys = pageUrlsJson.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val num = k.toIntOrNull()
+                        val u = pageUrlsJson.optString(k, "")
+                        if (num != null && u.isNotBlank()) knownPageUrls[num] = u
                     }
-                    val pageUrlsJson = planObj.optJSONObject("pageUrls")
-                    if (pageUrlsJson != null) {
-                        val keys = pageUrlsJson.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            val num = k.toIntOrNull()
-                            val u = pageUrlsJson.optString(k, "")
-                            if (num != null && u.isNotBlank()) knownPageUrls[num] = u
-                        }
-                    }
+                }
 
-                    val rawExtract = evalJs(webView, DOM_EXTRACT_JS)
-                    val pageData = parseExtractedPage(rawExtract)
-                    if (title.isBlank() && pageData.title.isNotBlank()) {
-                        title = pageData.title
-                    }
+                val targetTotal = if (pagesTotalHint > 0) minOf(pagesTotalHint, maxPages) else 0
+                pagesCrawled = 1
+                Log.d("Pagination", "正在抓取第 1/$targetTotal 頁: $page1Url，本頁新增 $newP1 張，累計 ${collected.size} 張圖")
+                onParseProgress(1, targetTotal, collected.size)
 
-                    val currentPageImgUrls = mutableSetOf<String>()
-                    var newAdded = 0
-                    pageData.images.forEach { raw ->
-                        currentPageImgUrls.add(raw.url)
-                        if (seenImgUrls.add(raw.url)) {
-                            newAdded++
-                            val tooSmall = (raw.width in 1 until minWidth) || (raw.height in 1 until minHeight)
-                            collected.add(
-                                raw.copy(
-                                    index = collected.size + 1,
-                                    referer = currentUrl,
-                                    selected = !tooSmall
-                                )
-                            )
-                        }
-                    }
+                val inferredTemplate = if (pagesTotalHint > 1) {
+                    inferPageUrlTemplate(page1Url, knownPageUrls, patternPrefix, patternSuffix)
+                } else null
 
-                    val displayTotal = if (pagesTotalHint > 0) minOf(pagesTotalHint, maxPages) else 0
-                    Log.d("Pagination", "正在抓取第 $pagesCrawled/$displayTotal 頁: $currentUrl，本頁新增 $newAdded 張，累計 ${collected.size} 張圖")
-                    onParseProgress(pagesCrawled, displayTotal, collected.size)
+                if (inferredTemplate != null && targetTotal > 1) {
+                    Log.d("Pagination", "偵測到總頁數 $pagesTotalHint 頁，自動推算範本: $inferredTemplate（預計抓取 $targetTotal 頁）")
+                    var consecutiveNoNew = 0
+                    for (pageNum in 2..targetTotal) {
+                        val nextUrl = knownPageUrls[pageNum] ?: inferredTemplate.replace("{page}", pageNum.toString())
+                        if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
+                        loadUrlAndWait(webView, nextUrl)
+                        val (newAdded, _) = collectCurrentPage(webView.url?.takeIf { it.isNotBlank() } ?: nextUrl)
+                        pagesCrawled = pageNum
+                        Log.d("Pagination", "正在抓取第 $pageNum/$targetTotal 頁: $nextUrl，本頁新增 $newAdded 張，累計 ${collected.size} 張圖")
+                        onParseProgress(pageNum, targetTotal, collected.size)
 
-                    if (pagesCrawled > 1) {
                         if (newAdded == 0) {
                             consecutiveNoNew++
                             if (consecutiveNoNew >= 2) break
@@ -200,43 +184,37 @@ class WebViewExtractor(
                             consecutiveNoNew = 0
                         }
                     }
-
-                    if (pagesCrawled >= maxPages) break
-                    if (pagesTotalHint > 0 && pagesCrawled >= pagesTotalHint) break
-
-                    val nextPageNum = pagesCrawled + 1
-                    var nextCandidate: String? = null
-                    val mapped = knownPageUrls[nextPageNum]
-                    if (!mapped.isNullOrBlank() && mapped !in visitedUrls) {
-                        nextCandidate = mapped
-                    }
-                    if (nextCandidate == null && pagesTotalHint >= nextPageNum) {
-                        val built = buildPathNumberUrl(currentUrl, nextPageNum, patternPrefix, patternSuffix)
-                        if (!built.isNullOrBlank() && built !in visitedUrls) {
-                            nextCandidate = built
+                } else {
+                    val visitedUrls = mutableSetOf(page1Url)
+                    var consecutiveNoNew = 0
+                    while (pagesCrawled < maxPages) {
+                        val currentUrl = webView.url?.takeIf { it.isNotBlank() } ?: page1Url
+                        val stepObj = parseJsonObject(evalJs(webView, ADVANCE_PAGINATION_JS))
+                        when (stepObj.optString("action", "none")) {
+                            "navigate" -> {
+                                val nextUrl = stepObj.optString("url", "")
+                                if (nextUrl.isBlank() || nextUrl in visitedUrls) break
+                                visitedUrls.add(nextUrl)
+                                if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
+                                loadUrlAndWait(webView, nextUrl)
+                            }
+                            "clicked" -> {
+                                if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
+                                val changed = waitForSpaDomChange(webView, currentUrl, prevImgSet)
+                                if (!changed) break
+                            }
+                            else -> break
                         }
-                    }
-
-                    if (nextCandidate != null) {
-                        if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
-                        loadUrlAndWait(webView, nextCandidate)
-                        continue
-                    }
-
-                    val stepObj = parseJsonObject(evalJs(webView, ADVANCE_PAGINATION_JS))
-                    when (stepObj.optString("action", "none")) {
-                        "navigate" -> {
-                            val nextUrl = stepObj.optString("url", "")
-                            if (nextUrl.isBlank() || nextUrl in visitedUrls) break
-                            if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
-                            loadUrlAndWait(webView, nextUrl)
+                        pagesCrawled++
+                        val (newAdded, nextSet) = collectCurrentPage(webView.url?.takeIf { it.isNotBlank() } ?: currentUrl)
+                        prevImgSet = nextSet
+                        onParseProgress(pagesCrawled, targetTotal, collected.size)
+                        if (newAdded == 0) {
+                            consecutiveNoNew++
+                            if (consecutiveNoNew >= 2) break
+                        } else {
+                            consecutiveNoNew = 0
                         }
-                        "clicked" -> {
-                            if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
-                            val changed = waitForSpaDomChange(webView, currentUrl, currentPageImgUrls)
-                            if (!changed) break
-                        }
-                        else -> break
                     }
                 }
             }
@@ -253,31 +231,89 @@ class WebViewExtractor(
         )
     }
 
-    private fun buildPathNumberUrl(
+    private fun diffTwoPageUrls(numA: Int, urlA: String, numB: Int, urlB: String): String? {
+        if (numA == numB || urlA == urlB) return null
+        val sa = numA.toString()
+        val sb = numB.toString()
+        var pLen = 0
+        val maxP = minOf(urlA.length, urlB.length)
+        while (pLen < maxP && urlA[pLen] == urlB[pLen]) pLen++
+
+        val remA = urlA.length - pLen
+        val remB = urlB.length - pLen
+        var sLen = 0
+        while (sLen < minOf(remA, remB) && urlA[urlA.length - 1 - sLen] == urlB[urlB.length - 1 - sLen]) sLen++
+
+        while (pLen > 0 && urlA[pLen - 1].isDigit()) pLen--
+        while (sLen > 0 && urlA[urlA.length - sLen].isDigit()) sLen--
+
+        val midA = urlA.substring(pLen, urlA.length - sLen)
+        val midB = urlB.substring(pLen, urlB.length - sLen)
+        if (midA == sa && midB == sb) {
+            val prefix = urlA.substring(0, pLen)
+            val suffix = if (sLen > 0) urlA.substring(urlA.length - sLen) else ""
+            return "$prefix{page}$suffix"
+        }
+        return null
+    }
+
+    private fun inferPageUrlTemplate(
         currentUrl: String,
-        nextPageNum: Int,
+        pageUrls: Map<Int, String>,
         patternPrefix: String?,
         patternSuffix: String?
     ): String? {
-        if (!patternPrefix.isNullOrBlank()) {
-            return "$patternPrefix$nextPageNum${patternSuffix.orEmpty()}"
+        val sorted = pageUrls.entries.filter { it.key >= 2 && it.value.isNotBlank() }.sortedBy { it.key }
+        if (sorted.size >= 2) {
+            val last = sorted.last()
+            for (i in 0 until sorted.size - 1) {
+                val tpl = diffTwoPageUrls(sorted[i].key, sorted[i].value, last.key, last.value)
+                if (tpl != null) return tpl
+            }
         }
+        if (sorted.isNotEmpty()) {
+            val (k, urlK) = sorted.first()
+            val uri = runCatching { Uri.parse(urlK) }.getOrNull()
+            val path = uri?.encodedPath
+            if (uri != null && path != null) {
+                val m = Regex("""^(.*/)$k/?$""").matchEntire(path)
+                if (m != null) {
+                    return uri.buildUpon().encodedPath("${m.groupValues[1]}{page}").build().toString()
+                        .replace("%7Bpage%7D", "{page}")
+                }
+            }
+            val originEnd = urlK.indexOf('/', urlK.indexOf("://").coerceAtLeast(0) + 3)
+            if (originEnd > 0) {
+                val origin = urlK.substring(0, originEnd)
+                val rest = urlK.substring(originEnd)
+                val replaced = Regex("""(?<!\d)$k(?!\d)""").replaceFirst(rest, "{page}")
+                if (replaced != rest) return origin + replaced
+            }
+        }
+        if (!patternPrefix.isNullOrBlank()) {
+            return "$patternPrefix{page}${patternSuffix.orEmpty()}"
+        }
+        val b2 = buildPathNumberUrl(currentUrl, 2)
+        val b3 = buildPathNumberUrl(currentUrl, 3)
+        if (b2 != null && b3 != null) return diffTwoPageUrls(2, b2, 3, b3)
+        return null
+    }
+
+    private fun buildPathNumberUrl(currentUrl: String, nextPageNum: Int): String? {
         val uri = runCatching { Uri.parse(currentUrl) }.getOrNull() ?: return null
         val path = uri.encodedPath ?: return null
         val m = pathNumRegex.matchEntire(path)
         if (m != null) {
-            val newPath = "${m.groupValues[1]}$nextPageNum"
-            return uri.buildUpon().encodedPath(newPath).build().toString()
+            return uri.buildUpon().encodedPath("${m.groupValues[1]}$nextPageNum").build().toString()
         }
         if (path.isNotBlank() && path != "/") {
-            val clean = path.trimEnd('/')
-            return uri.buildUpon().encodedPath("$clean/$nextPageNum").build().toString()
+            return uri.buildUpon().encodedPath("${path.trimEnd('/')}/$nextPageNum").build().toString()
         }
         return null
     }
 
     private suspend fun loadUrlAndWait(webView: WebView, url: String) {
-        withTimeoutOrNull(25_000L) {
+        withTimeoutOrNull(30_000L) {
             suspendCancellableCoroutine<Unit> { cont ->
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
@@ -506,9 +542,10 @@ class WebViewExtractor(
                     var absHref = '';
                     try { absHref = new URL(rawHref, window.location.href).href; } catch(e) { continue; }
                     var u = new URL(absHref);
+                    if (u.origin !== curObj.origin) continue;
                     var sameId = !curId || u.searchParams.get('id') === curId;
                     var pm = u.pathname.match(/^(.*\/)(\d+)\/?$/);
-                    if (pm && sameId && u.origin === curObj.origin) {
+                    if (pm && sameId) {
                         var pNum = parseInt(pm[2], 10);
                         if (pNum >= 1 && pNum <= 2000) {
                             if (pNum > maxPage) maxPage = pNum;
@@ -520,7 +557,7 @@ class WebViewExtractor(
                         }
                     } else {
                         var txt = (a.innerText || a.textContent || '').trim();
-                        if (/^\d{1,4}$/.test(txt) && sameId && u.origin === curObj.origin) {
+                        if (/^\d{1,4}$/.test(txt) && sameId) {
                             var pn = parseInt(txt, 10);
                             if (pn >= 1 && pn <= 2000) {
                                 if (pn > maxPage) maxPage = pn;

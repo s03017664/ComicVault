@@ -1,7 +1,7 @@
 {
-  "name": "ComicVault v1.2.2",
+  "name": "ComicVault v1.2.3",
   "short_name": "ComicVault",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "description": "跨平台網頁圖片批次下載、書架管理與 PDF 工具箱",
   "start_url": "/",
   "display": "standalone",

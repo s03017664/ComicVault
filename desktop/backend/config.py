@@ -5,7 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 APP_NAME = "ComicVault"
-APP_VERSION = "v1.2.2"
+APP_VERSION = "v1.2.3"
 
 DESKTOP_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = DESKTOP_ROOT / "data"
@@ -32,7 +32,7 @@ class AppSettings(BaseModel):
     concurrency: int = Field(default=3, ge=1, le=6)
     create_subfolder: bool = True
     delete_temp_after_pdf: bool = False
-    max_pages: int = 30
+    max_pages: int = 50
     request_delay_sec: float = 1.5
     min_image_width: int = 300
     min_image_height: int = 300

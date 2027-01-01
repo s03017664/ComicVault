@@ -13,7 +13,7 @@ from ..session_manager import session_manager
 from .pagination import (
     ADVANCE_PAGINATION_JS,
     DETECT_PAGINATION_PLAN_JS,
-    build_path_number_url,
+    infer_page_url_template,
     resolve_next_url,
 )
 
@@ -112,6 +112,24 @@ EXTRACT_IMAGES_JS = """
 PIXIV_ARTWORK_RE = re.compile(r"pixiv\.net/(?:[a-z]{2}/)?artworks/(\d+)", re.IGNORECASE)
 
 
+async def _goto_with_retry(page: Any, target_url: str, retries: int = 2) -> None:
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            await page.goto(target_url, wait_until="domcontentloaded", timeout=60000)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=7000)
+            except Exception:
+                pass
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                await asyncio.sleep(1.5)
+    if last_exc:
+        raise last_exc
+
+
 async def _extract_pixiv_direct_api(
     illust_id: str,
     source_url: str,
@@ -185,7 +203,7 @@ async def _extract_pixiv_direct_api(
 
 
 async def _extract_pixiv_artwork_browser(page: Any, illust_id: str, source_url: str) -> dict[str, Any]:
-    await page.goto(source_url, wait_until="domcontentloaded", timeout=45000)
+    await _goto_with_retry(page, source_url)
 
     detail = await page.evaluate(
         """async (id) => {
@@ -298,7 +316,7 @@ async def _wait_for_spa_page_change(
 
 async def extract_images_from_url(
     url: str,
-    max_pages: int = 30,
+    max_pages: int = 50,
     request_delay_sec: float = 1.5,
     min_width: int = 300,
     min_height: int = 300,
@@ -307,9 +325,10 @@ async def extract_images_from_url(
     explicit_page_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Parses a URL (or an explicit list of expanded template page URLs as ONE comic task).
-    Supports path-number + query-param pagination (e.g. .../4?id=709944), <select> page jump,
-    next-page buttons, and prints clear [Pagination] logs to the terminal.
+    Automatic total-page detection + URL template reverse-engineering:
+    1) On Page 1, detects totalPages from <select> and pagination bar (ignoring "...").
+    2) Reverse-engineers {page} URL template from any discovered page link (e.g. page 2 / page 13).
+    3) Generates and crawls pages 1..min(totalPages, max_pages) directly without relying on "Next" buttons.
     """
     if not explicit_page_urls:
         pixiv_match = PIXIV_ARTWORK_RE.search(url)
@@ -345,113 +364,19 @@ async def extract_images_from_url(
                 seen_img_urls: set[str] = set()
                 page_title = ""
 
-                # Mode A: Explicit page-range template expansion (single comic task)
-                if explicit_page_urls:
-                    total_target = len(explicit_page_urls)
-                    pages_crawled = 0
-                    for idx, target_url in enumerate(explicit_page_urls, start=1):
-                        pages_crawled = idx
-                        await page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-                        try:
-                            await page.wait_for_load_state("networkidle", timeout=6000)
-                        except Exception:
-                            pass
-                        await _auto_scroll_to_bottom(page)
-                        extracted = await page.evaluate(EXTRACT_IMAGES_JS)
-                        if not page_title:
-                            page_title = _pick_title(extracted)
-
-                        new_added = 0
-                        for img in extracted.get("images", []):
-                            img_url = img.get("url", "")
-                            if not img_url or img_url in seen_img_urls:
-                                continue
-                            seen_img_urls.add(img_url)
-                            new_added += 1
-                            all_images.append(
-                                {
-                                    "url": img_url,
-                                    "width": int(img.get("width") or 0),
-                                    "height": int(img.get("height") or 0),
-                                    "alt": img.get("alt") or "",
-                                    "source_page": target_url,
-                                    "referer": target_url,
-                                }
-                            )
-
-                        print(
-                            f"[Pagination] 正在抓取第 {idx}/{total_target} 頁: {target_url}，本頁新增 {new_added} 張，累計 {len(all_images)} 張圖",
-                            flush=True,
-                        )
-                        if on_parse_progress:
-                            await on_parse_progress(idx, total_target, len(all_images))
-
-                        if idx < total_target and request_delay_sec > 0:
-                            await asyncio.sleep(request_delay_sec)
-
-                    cookie_header = await _cookies_to_header(context, explicit_page_urls[0])
-                    return _finalize_extraction(
-                        {
-                            "title": page_title or urlparse(url).hostname or "ComicVault_Task",
-                            "pages_crawled": pages_crawled,
-                            "pages_total_hint": total_target,
-                            "images": all_images,
-                            "cookie_header": cookie_header,
-                        },
-                        min_width,
-                        min_height,
-                    )
-
-                # Mode B: Automatic multi-page detection (including .../{num}?id=... pattern)
-                visited_urls: set[str] = set()
-                known_page_urls: dict[int, str] = {}
-                pattern_prefix: str | None = None
-                pattern_suffix: str | None = None
-                pages_crawled = 0
-                pages_total_hint = 0
-                page_limit = max(1, int(max_pages))
-                consecutive_no_new = 0
-
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-
-                while pages_crawled < page_limit:
-                    current_url = page.url or url
-                    visited_urls.add(current_url)
-                    pages_crawled += 1
-
-                    try:
-                        await page.wait_for_load_state("networkidle", timeout=6000)
-                    except Exception:
-                        pass
-
+                async def collect_current_page(source_page_url: str) -> tuple[int, set[str]]:
+                    nonlocal page_title
                     await _auto_scroll_to_bottom(page)
-
-                    # Inspect pagination structure (totalPages, pageUrls map, .../{num}?id=... pattern)
-                    plan = await page.evaluate(DETECT_PAGINATION_PLAN_JS)
-                    if isinstance(plan, dict):
-                        det_total = int(plan.get("totalPages") or 0)
-                        if det_total > pages_total_hint:
-                            pages_total_hint = det_total
-                        if plan.get("patternPrefix") and not pattern_prefix:
-                            pattern_prefix = plan.get("patternPrefix")
-                            pattern_suffix = plan.get("patternSuffix") or ""
-                        for k, v in (plan.get("pageUrls") or {}).items():
-                            try:
-                                known_page_urls[int(k)] = str(v)
-                            except Exception:
-                                pass
-
                     extracted = await page.evaluate(EXTRACT_IMAGES_JS)
                     if not page_title:
                         page_title = _pick_title(extracted)
-
-                    current_page_img_urls: set[str] = set()
+                    curr_set: set[str] = set()
                     new_added = 0
                     for img in extracted.get("images", []):
                         img_url = img.get("url", "")
                         if not img_url:
                             continue
-                        current_page_img_urls.add(img_url)
+                        curr_set.add(img_url)
                         if img_url in seen_img_urls:
                             continue
                         seen_img_urls.add(img_url)
@@ -462,72 +387,153 @@ async def extract_images_from_url(
                                 "width": int(img.get("width") or 0),
                                 "height": int(img.get("height") or 0),
                                 "alt": img.get("alt") or "",
-                                "source_page": current_url,
-                                "referer": current_url,
+                                "source_page": source_page_url,
+                                "referer": source_page_url,
                             }
                         )
+                    return new_added, curr_set
 
-                    display_total = min(pages_total_hint, page_limit) if pages_total_hint > 0 else 0
-                    total_label = f"/{display_total}" if display_total > 0 else ""
+                # Mode A: Explicit {page} template URLs provided by user
+                if explicit_page_urls:
+                    total_target = len(explicit_page_urls)
+                    for idx, target_url in enumerate(explicit_page_urls, start=1):
+                        try:
+                            await _goto_with_retry(page, target_url)
+                            new_added, _ = await collect_current_page(target_url)
+                        except Exception as exc:
+                            print(f"[Pagination] 第 {idx}/{total_target} 頁載入略過 ({exc}): {target_url}", flush=True)
+                            new_added = 0
+
+                        print(
+                            f"[Pagination] 正在抓取第 {idx}/{total_target} 頁: {target_url}，本頁新增 {new_added} 張，累計 {len(all_images)} 張圖",
+                            flush=True,
+                        )
+                        if on_parse_progress:
+                            await on_parse_progress(idx, total_target, len(all_images))
+                        if idx < total_target and request_delay_sec > 0:
+                            await asyncio.sleep(request_delay_sec)
+
+                    cookie_header = await _cookies_to_header(context, explicit_page_urls[0])
+                    return _finalize_extraction(
+                        {
+                            "title": page_title or urlparse(url).hostname or "ComicVault_Task",
+                            "pages_crawled": total_target,
+                            "pages_total_hint": total_target,
+                            "images": all_images,
+                            "cookie_header": cookie_header,
+                        },
+                        min_width,
+                        min_height,
+                    )
+
+                # Mode B: Automatic Page 1 -> Total Pages & URL Template Inference -> Direct Full Crawl
+                page_limit = max(1, int(max_pages))
+                await _goto_with_retry(page, url)
+                page1_url = page.url or url
+                new_added_p1, prev_img_set = await collect_current_page(page1_url)
+
+                plan = await page.evaluate(DETECT_PAGINATION_PLAN_JS)
+                pages_total_hint = int((plan or {}).get("totalPages") or 0)
+                known_page_urls: dict[int, str] = {}
+                for k, v in ((plan or {}).get("pageUrls") or {}).items():
+                    try:
+                        known_page_urls[int(k)] = str(v)
+                    except Exception:
+                        pass
+                pattern_prefix = (plan or {}).get("patternPrefix")
+                pattern_suffix = (plan or {}).get("patternSuffix") or ""
+
+                target_total = min(pages_total_hint, page_limit) if pages_total_hint > 0 else 0
+                total_label = f"/{target_total}" if target_total > 0 else ""
+                print(
+                    f"[Pagination] 正在抓取第 1{total_label} 頁: {page1_url}，本頁新增 {new_added_p1} 張，累計 {len(all_images)} 張圖",
+                    flush=True,
+                )
+                if on_parse_progress:
+                    await on_parse_progress(1, target_total, len(all_images))
+
+                pages_crawled = 1
+
+                # Direct template crawl when totalPages > 1 and a URL template can be inferred
+                inferred_template = (
+                    infer_page_url_template(page1_url, known_page_urls, pattern_prefix, pattern_suffix)
+                    if pages_total_hint > 1
+                    else None
+                )
+
+                if inferred_template and target_total > 1:
                     print(
-                        f"[Pagination] 正在抓取第 {pages_crawled}{total_label} 頁: {current_url}，本頁新增 {new_added} 張，累計 {len(all_images)} 張圖",
+                        f"[Pagination] 偵測到總頁數 {pages_total_hint} 頁，自動推算範本: {inferred_template}（預計抓取 {target_total} 頁）",
                         flush=True,
                     )
-                    if on_parse_progress:
-                        await on_parse_progress(pages_crawled, display_total, len(all_images))
+                    consecutive_no_new = 0
+                    for page_num in range(2, target_total + 1):
+                        next_url = known_page_urls.get(page_num) or inferred_template.replace("{page}", str(page_num))
+                        if request_delay_sec > 0:
+                            await asyncio.sleep(request_delay_sec)
+                        try:
+                            await _goto_with_retry(page, next_url)
+                            new_added, _ = await collect_current_page(page.url or next_url)
+                        except Exception as exc:
+                            print(f"[Pagination] 第 {page_num}/{target_total} 頁載入異常 ({exc}): {next_url}", flush=True)
+                            new_added = 0
 
-                    if pages_crawled > 1:
+                        pages_crawled = page_num
+                        print(
+                            f"[Pagination] 正在抓取第 {page_num}/{target_total} 頁: {next_url}，本頁新增 {new_added} 張，累計 {len(all_images)} 張圖",
+                            flush=True,
+                        )
+                        if on_parse_progress:
+                            await on_parse_progress(page_num, target_total, len(all_images))
+
                         if new_added == 0:
                             consecutive_no_new += 1
                             if consecutive_no_new >= 2:
-                                print("[Pagination] 連續兩頁未偵測到新圖片，停止翻頁。", flush=True)
+                                print("[Pagination] 連續兩頁無新圖片，提前結束翻頁。", flush=True)
                                 break
                         else:
                             consecutive_no_new = 0
+                else:
+                    # Fallback for SPA / AJAX or single-next-button sites without totalPages
+                    visited_urls: set[str] = {page1_url}
+                    consecutive_no_new = 0
+                    while pages_crawled < page_limit:
+                        step = await page.evaluate(ADVANCE_PAGINATION_JS)
+                        action = (step or {}).get("action", "none")
+                        current_url = page.url or page1_url
 
-                    if pages_crawled >= page_limit:
-                        break
-                    if pages_total_hint > 0 and pages_crawled >= pages_total_hint:
-                        break
-
-                    next_page_num = pages_crawled + 1
-                    next_url_candidate: str | None = None
-
-                    # 1) Direct URL from discovered pagination map (e.g. page 2..13 links)
-                    if next_page_num in known_page_urls and known_page_urls[next_page_num] not in visited_urls:
-                        next_url_candidate = known_page_urls[next_page_num]
-
-                    # 2) Path-number + query-param pattern (e.g. .../1?id=709944 -> .../2?id=709944) when totalPages detected
-                    if not next_url_candidate and pages_total_hint >= next_page_num:
-                        built = build_path_number_url(current_url, next_page_num, pattern_prefix, pattern_suffix)
-                        if built and built not in visited_urls:
-                            next_url_candidate = built
-
-                    if next_url_candidate:
-                        if request_delay_sec > 0:
-                            await asyncio.sleep(request_delay_sec)
-                        await page.goto(next_url_candidate, wait_until="domcontentloaded", timeout=45000)
-                        continue
-
-                    # 3) DOM Next button / Active+1 / <select> change fallback
-                    step = await page.evaluate(ADVANCE_PAGINATION_JS)
-                    action = (step or {}).get("action", "none")
-
-                    if action == "navigate":
-                        next_url = resolve_next_url(current_url, step.get("url"))
-                        if not next_url or next_url in visited_urls:
+                        if action == "navigate":
+                            next_url = resolve_next_url(current_url, step.get("url"))
+                            if not next_url or next_url in visited_urls:
+                                break
+                            visited_urls.add(next_url)
+                            if request_delay_sec > 0:
+                                await asyncio.sleep(request_delay_sec)
+                            await _goto_with_retry(page, next_url)
+                        elif action == "clicked":
+                            if request_delay_sec > 0:
+                                await asyncio.sleep(request_delay_sec)
+                            changed = await _wait_for_spa_page_change(page, current_url, prev_img_set)
+                            if not changed:
+                                break
+                        else:
                             break
-                        if request_delay_sec > 0:
-                            await asyncio.sleep(request_delay_sec)
-                        await page.goto(next_url, wait_until="domcontentloaded", timeout=45000)
-                    elif action == "clicked":
-                        if request_delay_sec > 0:
-                            await asyncio.sleep(request_delay_sec)
-                        changed = await _wait_for_spa_page_change(page, current_url, current_page_img_urls)
-                        if not changed:
-                            break
-                    else:
-                        break
+
+                        pages_crawled += 1
+                        new_added, prev_img_set = await collect_current_page(page.url or current_url)
+                        print(
+                            f"[Pagination] 正在抓取第 {pages_crawled} 頁: {page.url or current_url}，本頁新增 {new_added} 張，累計 {len(all_images)} 張圖",
+                            flush=True,
+                        )
+                        if on_parse_progress:
+                            await on_parse_progress(pages_crawled, target_total, len(all_images))
+
+                        if new_added == 0:
+                            consecutive_no_new += 1
+                            if consecutive_no_new >= 2:
+                                break
+                        else:
+                            consecutive_no_new = 0
 
                 cookie_header = await _cookies_to_header(context, url)
                 return _finalize_extraction(

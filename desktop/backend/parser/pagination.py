@@ -15,7 +15,7 @@ DETECT_PAGINATION_PLAN_JS = """
     const currentQuery = currentUrlObj.search || '';
     const currentId = currentUrlObj.searchParams.get('id') || '';
 
-    // 1. Scan <select> dropdowns ("跳到頁數" etc.)
+    // 1. Priority: Scan <select> dropdowns ("跳到頁數" etc.) for exact totalPages
     for (const sel of document.querySelectorAll('select')) {
         const meta = (
             (sel.name || '') + ' ' + (sel.id || '') + ' ' + (sel.className || '') + ' ' +
@@ -40,7 +40,7 @@ DETECT_PAGINATION_PLAN_JS = """
         }
     }
 
-    // 2. Scan all <a> links for numeric pagination & path-number + query pattern (e.g. .../2?id=709944)
+    // 2. Scan ALL <a> links for numeric page links (e.g. 1 2 3 4 5 6 7 ... 13 >)
     for (const a of document.querySelectorAll('a[href]')) {
         const rawHref = (a.getAttribute('href') || '').trim();
         if (!rawHref || rawHref === '#' || rawHref.toLowerCase().startsWith('javascript:')) continue;
@@ -52,11 +52,12 @@ DETECT_PAGINATION_PLAN_JS = """
         }
         const txt = (a.innerText || a.textContent || '').trim();
         const u = new URL(absHref);
+        if (u.origin !== currentUrlObj.origin) continue;
 
-        // Match path ending in /{num} with matching query/id (e.g. .../4?id=709944)
-        const pathMatch = u.pathname.match(/^(.*\\/)(\\d+)\\/?$/);
         const sameId = !currentId || u.searchParams.get('id') === currentId;
-        if (pathMatch && sameId && u.origin === currentUrlObj.origin) {
+        const pathMatch = u.pathname.match(/^(.*\\/)(\\d+)\\/?$/);
+
+        if (pathMatch && sameId) {
             const pNum = parseInt(pathMatch[2], 10);
             if (pNum >= 1 && pNum <= 2000) {
                 if (pNum > maxPage) maxPage = pNum;
@@ -66,7 +67,7 @@ DETECT_PAGINATION_PLAN_JS = """
                     patternSuffix = u.search || '';
                 }
             }
-        } else if (/^\\d{1,4}$/.test(txt) && sameId && u.origin === currentUrlObj.origin) {
+        } else if (/^\\d{1,4}$/.test(txt) && sameId) {
             const pNum = parseInt(txt, 10);
             if (pNum >= 1 && pNum <= 2000) {
                 if (pNum > maxPage) maxPage = pNum;
@@ -75,7 +76,7 @@ DETECT_PAGINATION_PLAN_JS = """
         }
     }
 
-    // 3. Also check pagination containers for plain text max page (e.g. 1 2 3 ... 13)
+    // 3. Scan pagination containers ignoring "..." to catch plain-text max page numbers
     const pagContainers = Array.from(document.querySelectorAll(
         'nav, .pagination, .pager, .pages, .page-nav, .page-numbers, [class*="paginat"], [class*="pager"], [id*="pag"]'
     ));
@@ -89,7 +90,7 @@ DETECT_PAGINATION_PLAN_JS = """
         }
     }
 
-    // 4. If current URL itself is .../{num}?id=... and no patternPrefix was captured yet
+    // 4. Fallback: inspect current URL if it ends with /{num}
     if (!patternPrefix) {
         const curMatch = currentUrlObj.pathname.match(/^(.*\\/)(\\d+)\\/?$/);
         if (curMatch) {
@@ -139,7 +140,6 @@ ADVANCE_PAGINATION_JS = """
         }
     };
 
-    // Priority 1: rel="next" & standard/symbol Next buttons
     const linkRel = document.querySelector('link[rel="next"]');
     if (linkRel && linkRel.href && linkRel.href !== window.location.href) {
         return { action: 'navigate', url: linkRel.href, reason: 'link-rel-next' };
@@ -178,51 +178,6 @@ ADVANCE_PAGINATION_JS = """
         return { action: 'clicked', url: null, reason: 'next-btn-click' };
     }
 
-    // Priority 2: Active/Current page number + 1 detection
-    const pagContainers = Array.from(document.querySelectorAll(
-        'nav, .pagination, .pager, .pages, .page-nav, .page-numbers, [class*="paginat"], [class*="pager"], [id*="pag"]'
-    ));
-    for (const container of pagContainers) {
-        const items = Array.from(container.querySelectorAll('a, button, span, strong, em, li'));
-        let activeEl = null;
-        let currentNum = null;
-        for (const item of items) {
-            const txt = (item.innerText || item.textContent || '').trim();
-            if (!/^\\d{1,4}$/.test(txt)) continue;
-            const cls = (item.className || '').toString().toLowerCase();
-            const isCurrent =
-                item.getAttribute('aria-current') === 'page' ||
-                /\\b(active|current|selected|on|now|is-active|is-current)\\b/.test(cls) ||
-                item.tagName === 'STRONG' || item.tagName === 'EM' ||
-                (item.tagName === 'SPAN' && !item.querySelector('a'));
-            if (isCurrent) {
-                activeEl = item;
-                currentNum = parseInt(txt, 10);
-                break;
-            }
-        }
-        if (currentNum !== null) {
-            const targetText = String(currentNum + 1);
-            const sib = activeEl && activeEl.nextElementSibling;
-            if (sib && !isDisabled(sib) && (sib.innerText || sib.textContent || '').trim() === targetText) {
-                const href = getNavigableHref(sib);
-                if (href) return { action: 'navigate', url: href, reason: 'active-sibling-href' };
-                (sib.querySelector('a, button') || sib).click();
-                return { action: 'clicked', url: null, reason: 'active-sibling-click' };
-            }
-            for (const el of container.querySelectorAll('a, button')) {
-                if (isDisabled(el)) continue;
-                if ((el.innerText || el.textContent || '').trim() === targetText) {
-                    const href = getNavigableHref(el);
-                    if (href) return { action: 'navigate', url: href, reason: 'active-plus1-href' };
-                    el.click();
-                    return { action: 'clicked', url: null, reason: 'active-plus1-click' };
-                }
-            }
-        }
-    }
-
-    // Priority 3: "跳到頁數" <select> dropdown
     for (const sel of document.querySelectorAll('select')) {
         if (isDisabled(sel)) continue;
         const opts = Array.from(sel.options || []);
@@ -257,35 +212,118 @@ ADVANCE_PAGINATION_JS = """
 """
 
 
+def _diff_two_page_urls(num_a: int, url_a: str, num_b: int, url_b: str) -> str | None:
+    """Finds exact {page} template by diffing two pagination URLs (e.g. page 2 vs page 13)."""
+    if num_a == num_b or url_a == url_b:
+        return None
+    sa, sb = str(num_a), str(num_b)
+
+    # Longest common prefix
+    max_p = min(len(url_a), len(url_b))
+    p_len = 0
+    while p_len < max_p and url_a[p_len] == url_b[p_len]:
+        p_len += 1
+
+    # Longest common suffix (non-overlapping with prefix)
+    rem_a = len(url_a) - p_len
+    rem_b = len(url_b) - p_len
+    s_len = 0
+    while s_len < min(rem_a, rem_b) and url_a[len(url_a) - 1 - s_len] == url_b[len(url_b) - 1 - s_len]:
+        s_len += 1
+
+    # Backtrack prefix/suffix if digits of page numbers happened to share leading/trailing digit
+    # (e.g. page 12 vs page 13 share '1', page 2 vs page 12 share '2')
+    while p_len > 0 and url_a[p_len - 1].isdigit():
+        p_len -= 1
+    while s_len > 0 and url_a[len(url_a) - s_len].isdigit():
+        s_len -= 1
+
+    mid_a = url_a[p_len : len(url_a) - s_len if s_len else len(url_a)]
+    mid_b = url_b[p_len : len(url_b) - s_len if s_len else len(url_b)]
+    if mid_a == sa and mid_b == sb:
+        prefix = url_a[:p_len]
+        suffix = url_a[len(url_a) - s_len :] if s_len else ""
+        return f"{prefix}{{page}}{suffix}"
+    return None
+
+
+def infer_page_url_template(
+    current_url: str,
+    page_urls: dict[int, str],
+    pattern_prefix: str | None = None,
+    pattern_suffix: str | None = None,
+) -> str | None:
+    """
+    Reverse-engineers a {page} URL template from discovered pagination links on page 1.
+    Works for any URL style: .../2?id=709944, ...?id=709944&page=2, .../ch-2.html, etc.
+    """
+    # 1. Exact 2-link diff (most reliable!)
+    sorted_items = sorted((k, v) for k, v in page_urls.items() if k >= 2 and v)
+    if len(sorted_items) >= 2:
+        for i in range(len(sorted_items) - 1):
+            tpl = _diff_two_page_urls(
+                sorted_items[i][0], sorted_items[i][1],
+                sorted_items[-1][0], sorted_items[-1][1],
+            )
+            if tpl:
+                return tpl
+
+    # 2. Single-link diff against page 1 URL (e.g. page 2 link .../2?id=709944)
+    if sorted_items:
+        k, url_k = sorted_items[0]
+        # Try replacing standalone token k in path or query
+        parsed_k = urlparse(url_k)
+        # Path ending /{k}
+        m_path = re.match(rf"^(.*/){k}/?$", parsed_k.path)
+        if m_path:
+            return urlunparse(parsed_k._replace(path=f"{m_path.group(1)}{{page}}"))
+        # Query param =k
+        qs = parse_qs(parsed_k.query, keep_blank_values=True)
+        for qk, qv in qs.items():
+            if qv and qv[0] == str(k) and qk.lower() in ("page", "p", "pg", "pn", "index"):
+                qs[qk] = ["{page}"]
+                return urlunparse(parsed_k._replace(query=urlencode(qs, doseq=True))).replace("%7Bpage%7D", "{page}")
+        # General standalone number replacement in URL (after origin)
+        origin = f"{parsed_k.scheme}://{parsed_k.netloc}"
+        rest = url_k[len(origin) :]
+        replaced, count = re.subn(rf"(?<!\d){k}(?!\d)", "{page}", rest, count=1)
+        if count == 1:
+            return origin + replaced
+
+    # 3. DOM patternPrefix / patternSuffix
+    if pattern_prefix:
+        return f"{pattern_prefix}{{page}}{pattern_suffix or ''}"
+
+    # 4. Fallback: infer from current_url itself
+    built_2 = build_path_number_url(current_url, 2)
+    built_3 = build_path_number_url(current_url, 3)
+    if built_2 and built_3:
+        return _diff_two_page_urls(2, built_2, 3, built_3)
+
+    return None
+
+
 def build_path_number_url(
     current_url: str,
     next_page_num: int,
     pattern_prefix: str | None = None,
     pattern_suffix: str | None = None,
 ) -> str | None:
-    """
-    Constructs the next page URL for path-number + query-param patterns like:
-      - https://example.com/D/1?id=709944  -> .../2?id=709944
-      - https://example.com/D?id=709944    -> .../2?id=709944 (when totalPages > 1)
-    """
     if pattern_prefix:
         return f"{pattern_prefix}{next_page_num}{pattern_suffix or ''}"
 
     parsed = urlparse(current_url)
-    # Case 1: path already ends in /{digits}
     m = re.match(r"^(.*/)(\d+)/?$", parsed.path)
     if m:
         new_path = f"{m.group(1)}{next_page_num}"
         return urlunparse(parsed._replace(path=new_path))
 
-    # Case 2: query param has page/p/pg
     qs = parse_qs(parsed.query, keep_blank_values=True)
     for key in ("page", "p", "pg"):
         if key in qs and qs[key] and qs[key][0].isdigit():
             qs[key] = [str(next_page_num)]
             return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
 
-    # Case 3: page 1 has no trailing page number, e.g. /D?id=709944 -> /D/2?id=709944
     if parsed.path and parsed.path != "/":
         clean_path = parsed.path.rstrip("/")
         return urlunparse(parsed._replace(path=f"{clean_path}/{next_page_num}"))
@@ -294,7 +332,6 @@ def build_path_number_url(
 
 
 def expand_page_template(template_url: str, start_page: int, end_page: int) -> list[str]:
-    """Expands a URL template containing {page} into an ordered list of page URLs."""
     tpl = template_url.strip()
     if "{page}" not in tpl:
         raise ValueError("範本網址必須包含 {page} 佔位符（例如 https://example.com/D/{page}?id=709944）")
