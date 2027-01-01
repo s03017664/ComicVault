@@ -9,8 +9,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from ..config import DEFAULT_USER_AGENT
-from ..session_manager import session_manager
+from .config import DEFAULT_USER_AGENT
+from .session_manager import session_manager
 
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
