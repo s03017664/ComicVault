@@ -1,4 +1,4 @@
-# ComicVault `v1.2.0`
+# ComicVault `v1.2.1`
 
 跨平台（Android 手機 + Windows 電腦）網頁圖片批次下載、書架管理與 PDF 工具箱。
 

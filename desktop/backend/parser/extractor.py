@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -10,7 +10,10 @@ from playwright.async_api import async_playwright
 
 from ..config import BROWSER_PROFILE_DIR, DEFAULT_USER_AGENT
 from ..session_manager import session_manager
-from .pagination import NEXT_LINK_JS, resolve_next_url
+from .pagination import ADVANCE_PAGINATION_JS, DETECT_TOTAL_PAGES_JS, resolve_next_url
+
+
+ParseProgressCallback = Callable[[int, int, int], Awaitable[None]]
 
 
 EXTRACT_IMAGES_JS = """
@@ -109,7 +112,6 @@ async def _extract_pixiv_direct_api(
     source_url: str,
     user_agent: str,
 ) -> dict[str, Any] | None:
-    """Fast-path Pixiv extraction directly via /ajax/illust/{id}/pages using synced Session Cookies."""
     cookie_header = await session_manager.extract_cookies_for_url("https://www.pixiv.net/")
     if not cookie_header:
         return None
@@ -169,6 +171,7 @@ async def _extract_pixiv_direct_api(
             return {
                 "title": title,
                 "pages_crawled": 1,
+                "pages_total_hint": 1,
                 "images": images,
                 "cookie_header": cookie_header,
             }
@@ -177,7 +180,6 @@ async def _extract_pixiv_direct_api(
 
 
 async def _extract_pixiv_artwork_browser(page: Any, illust_id: str, source_url: str) -> dict[str, Any]:
-    """Fallback Pixiv extractor via Playwright persistent browser context."""
     await page.goto(source_url, wait_until="domcontentloaded", timeout=45000)
 
     detail = await page.evaluate(
@@ -221,6 +223,7 @@ async def _extract_pixiv_artwork_browser(page: Any, illust_id: str, source_url: 
     return {
         "title": title,
         "pages_crawled": 1,
+        "pages_total_hint": 1,
         "images": images,
         "cookie_header": await _cookies_to_header(page.context, "https://www.pixiv.net/"),
     }
@@ -232,7 +235,6 @@ async def _cookies_to_header(context: Any, url: str) -> str:
 
 
 async def _auto_scroll_to_bottom(page: Any, max_steps: int = 30) -> None:
-    """Segmented auto-scroll to the very bottom so all lazy-loaded images trigger."""
     stagnant_rounds = 0
     for _ in range(max_steps):
         metrics = await page.evaluate(
@@ -244,7 +246,7 @@ async def _auto_scroll_to_bottom(page: Any, max_steps: int = 30) -> None:
                 return { sh, y, vh };
             }"""
         )
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.35)
         after = await page.evaluate(
             """() => {
                 const sh = document.body ? document.body.scrollHeight : document.documentElement.scrollHeight;
@@ -257,9 +259,37 @@ async def _auto_scroll_to_bottom(page: Any, max_steps: int = 30) -> None:
                 break
         else:
             stagnant_rounds = 0
-    # Scroll back to top briefly to ensure intersection observers settle
     await page.evaluate("window.scrollTo(0, 0)")
-    await asyncio.sleep(0.25)
+    await asyncio.sleep(0.2)
+
+
+async def _wait_for_spa_page_change(
+    page: Any,
+    prev_url: str,
+    prev_img_urls: set[str],
+    timeout_sec: float = 8.0,
+) -> bool:
+    """Waits after clicking a JS/AJAX next-page button until URL or image DOM updates."""
+    deadline = asyncio.get_event_loop().time() + timeout_sec
+    while asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.4)
+        try:
+            if page.url != prev_url:
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+                return True
+            curr_urls = set(
+                await page.evaluate(
+                    "() => Array.from(document.querySelectorAll('img')).map(i => i.getAttribute('data-original') || i.getAttribute('data-src') || i.currentSrc || i.src || '').filter(Boolean)"
+                )
+            )
+            if curr_urls and curr_urls != prev_img_urls and len(curr_urls - prev_img_urls) > 0:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 async def extract_images_from_url(
@@ -269,12 +299,15 @@ async def extract_images_from_url(
     min_width: int = 300,
     min_height: int = 300,
     user_agent: str = DEFAULT_USER_AGENT,
+    on_parse_progress: ParseProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Parses a URL (Pixiv fast API or Playwright dynamic auto-scroll + pagination)."""
+    """Parses a URL with 4-tier pagination (next button, active+1, select dropdown, AJAX click) + live progress."""
     pixiv_match = PIXIV_ARTWORK_RE.search(url)
     if pixiv_match:
         fast_res = await _extract_pixiv_direct_api(pixiv_match.group(1), url, user_agent)
         if fast_res and fast_res.get("images"):
+            if on_parse_progress:
+                await on_parse_progress(1, 1, len(fast_res["images"]))
             return _finalize_extraction(fast_res, min_width, min_height)
 
     async with session_manager._browser_lock:
@@ -291,28 +324,38 @@ async def extract_images_from_url(
 
                 if pixiv_match:
                     result = await _extract_pixiv_artwork_browser(page, pixiv_match.group(1), url)
+                    if on_parse_progress:
+                        await on_parse_progress(1, 1, len(result.get("images", [])))
                     return _finalize_extraction(result, min_width, min_height)
 
-                visited: set[str] = set()
-                current_url: str | None = url
+                visited_urls: set[str] = set()
                 all_images: list[dict[str, Any]] = []
                 seen_img_urls: set[str] = set()
                 page_title = ""
                 pages_crawled = 0
+                pages_total_hint = 0
+                page_limit = max(1, int(max_pages))
 
-                while current_url and pages_crawled < max(1, max_pages):
-                    if current_url in visited:
-                        break
-                    visited.add(current_url)
+                # Navigate to initial URL
+                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+
+                while pages_crawled < page_limit:
+                    current_url = page.url or url
+                    visited_urls.add(current_url)
                     pages_crawled += 1
 
-                    await page.goto(current_url, wait_until="domcontentloaded", timeout=45000)
                     try:
-                        await page.wait_for_load_state("networkidle", timeout=8000)
+                        await page.wait_for_load_state("networkidle", timeout=6000)
                     except Exception:
                         pass
 
+                    # Auto-scroll every page completely so all 20+ lazy images load
                     await _auto_scroll_to_bottom(page)
+
+                    detected_total = await page.evaluate(DETECT_TOTAL_PAGES_JS)
+                    if isinstance(detected_total, int) and detected_total > pages_total_hint:
+                        pages_total_hint = detected_total
+
                     extracted = await page.evaluate(EXTRACT_IMAGES_JS)
                     if not page_title:
                         raw_title = (extracted.get("title") or "").strip()
@@ -322,9 +365,13 @@ async def extract_images_from_url(
                         elif raw_title:
                             page_title = raw_title
 
+                    current_page_img_urls: set[str] = set()
                     for img in extracted.get("images", []):
                         img_url = img.get("url", "")
-                        if not img_url or img_url in seen_img_urls:
+                        if not img_url:
+                            continue
+                        current_page_img_urls.add(img_url)
+                        if img_url in seen_img_urls:
                             continue
                         seen_img_urls.add(img_url)
                         all_images.append(
@@ -338,23 +385,41 @@ async def extract_images_from_url(
                             }
                         )
 
-                    if pages_crawled >= max(1, max_pages):
+                    if on_parse_progress:
+                        display_total = min(pages_total_hint, page_limit) if pages_total_hint > 0 else 0
+                        await on_parse_progress(pages_crawled, display_total, len(all_images))
+
+                    if pages_crawled >= page_limit:
+                        break
+                    if pages_total_hint > 0 and pages_crawled >= pages_total_hint:
                         break
 
-                    detected_next = await page.evaluate(NEXT_LINK_JS)
-                    next_url = resolve_next_url(current_url, detected_next)
-                    if not next_url or next_url in visited:
-                        break
+                    # Advance to next page via 4-tier priority engine
+                    step = await page.evaluate(ADVANCE_PAGINATION_JS)
+                    action = (step or {}).get("action", "none")
 
-                    current_url = next_url
-                    if request_delay_sec > 0:
-                        await asyncio.sleep(request_delay_sec)
+                    if action == "navigate":
+                        next_url = resolve_next_url(current_url, step.get("url"))
+                        if not next_url or next_url in visited_urls:
+                            break
+                        if request_delay_sec > 0:
+                            await asyncio.sleep(request_delay_sec)
+                        await page.goto(next_url, wait_until="domcontentloaded", timeout=45000)
+                    elif action == "clicked":
+                        if request_delay_sec > 0:
+                            await asyncio.sleep(request_delay_sec)
+                        changed = await _wait_for_spa_page_change(page, current_url, current_page_img_urls)
+                        if not changed:
+                            break
+                    else:
+                        break
 
                 cookie_header = await _cookies_to_header(context, url)
                 return _finalize_extraction(
                     {
                         "title": page_title or urlparse(url).hostname or "ComicVault_Task",
                         "pages_crawled": pages_crawled,
+                        "pages_total_hint": pages_total_hint or pages_crawled,
                         "images": all_images,
                         "cookie_header": cookie_header,
                     },

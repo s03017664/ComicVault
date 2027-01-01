@@ -513,7 +513,18 @@ async def _process_queued_tasks(
 async def _parse_single_task(task: dict[str, Any], settings: AppSettings) -> None:
     task["status"] = "parsing"
     task["error"] = ""
+    task["parse_status"] = "正在載入第 1 頁..."
     await hub.broadcast({"type": "task_update", "task": task})
+
+    async def on_parse_prog(cur_page: int, total_hint: int, img_count: int) -> None:
+        task["pages_crawled"] = cur_page
+        task["pages_total_hint"] = total_hint
+        if total_hint > 0:
+            task["parse_status"] = f"正在解析第 {cur_page} / {total_hint} 頁，已累計 {img_count} 張圖片"
+        else:
+            task["parse_status"] = f"正在解析第 {cur_page} 頁，已累計 {img_count} 張圖片"
+        await hub.broadcast({"type": "task_update", "task": task})
+
     try:
         result = await extract_images_from_url(
             url=task["url"],
@@ -522,12 +533,15 @@ async def _parse_single_task(task: dict[str, Any], settings: AppSettings) -> Non
             min_width=settings.min_image_width,
             min_height=settings.min_image_height,
             user_agent=settings.user_agent,
+            on_parse_progress=on_parse_prog,
         )
         task["title"] = result.get("title") or task["url"]
         task["pages_crawled"] = result.get("pages_crawled", 1)
+        task["pages_total_hint"] = result.get("pages_total_hint", task["pages_crawled"])
         task["images"] = result.get("images", [])
         task["cookie_header"] = result.get("cookie_header", "")
         task["progress_total"] = len([i for i in task["images"] if i.get("selected", True)])
+        task["parse_status"] = f"解析完成（共 {task['pages_crawled']} 頁，{len(task['images'])} 張圖片）"
         task["status"] = "ready_preview" if task["images"] else "error"
         if not task["images"]:
             task["error"] = "未偵測到圖片（若需登入，請先於「登入管理」完成網站登入）。"

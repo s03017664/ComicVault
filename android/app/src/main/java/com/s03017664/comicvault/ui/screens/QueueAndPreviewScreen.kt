@@ -304,6 +304,22 @@ private fun QueuePane(
                                 }
                             }
                         }
+                        if (task.status == TaskStatus.PARSING && task.parseStatus.isNotBlank()) {
+                            Text(
+                                task.parseStatus,
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (task.pagesTotalHint > 0) {
+                                LinearProgressIndicator(
+                                    progress = { (task.pagesCrawled.toFloat() / task.pagesTotalHint.coerceAtLeast(1)).coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                        }
                         if (task.progressTotal > 0 && task.status == TaskStatus.DOWNLOADING) {
                             LinearProgressIndicator(
                                 progress = { task.progressCurrent.toFloat() / task.progressTotal.coerceAtLeast(1) },

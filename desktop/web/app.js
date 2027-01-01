@@ -122,7 +122,11 @@ function renderTasks() {
   }
 
   container.innerHTML = state.tasks.map((t, idx) => {
-    const pct = t.progress_total > 0 ? Math.round((t.progress_current / t.progress_total) * 100) : 0;
+    const parsePct = (t.status === 'parsing' && t.pages_total_hint > 0)
+      ? Math.min(100, Math.round((t.pages_crawled / t.pages_total_hint) * 100))
+      : 0;
+    const dlPct = t.progress_total > 0 ? Math.round((t.progress_current / t.progress_total) * 100) : 0;
+    const pct = t.status === 'parsing' ? parsePct : dlPct;
     const activeCls = t.id === state.activeTaskId ? 'active' : '';
     const statusCls = t.status === 'done' ? 'badge-ok' : t.status === 'error' ? 'badge-err' : '';
     const checked = t.include_in_merge !== false ? 'checked' : '';
@@ -157,9 +161,10 @@ function renderTasks() {
           ${t.fail_count ? `<span style="color:var(--danger)">失敗 ${t.fail_count}</span>` : ''}
           ${t.status === 'error' ? `<button class="btn btn-sm retry-btn" data-retry="${t.id}">重試</button>` : ''}
         </div>
+        ${t.parse_status && t.status === 'parsing' ? `<div style="color:var(--primary);font-size:12px;margin-top:6px;font-weight:600;">${escapeHtml(t.parse_status)}</div>` : ''}
         ${t.error ? `<div style="color:var(--danger);font-size:12px;margin-top:6px;">${escapeHtml(t.error)}</div>` : ''}
         ${t.output_path ? `<div style="color:var(--accent);font-size:12px;margin-top:6px;">輸出：${escapeHtml(t.output_path)}</div>` : ''}
-        ${t.progress_total > 0 ? `<div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
+        ${(t.progress_total > 0 || (t.status === 'parsing' && t.pages_total_hint > 0)) ? `<div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>` : ''}
         ${failedHtml}
       </div>
     `;
@@ -746,7 +751,7 @@ async function bindEvents() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ComicVault-v1.2.0-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ComicVault-v1.2.1-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     $('backupStatus').textContent = '已匯出備份檔案！';
   });

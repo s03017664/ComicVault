@@ -3,7 +3,7 @@ package com.s03017664.comicvault.data
 import kotlinx.serialization.Serializable
 
 const val APP_NAME = "ComicVault"
-const val APP_VERSION = "v1.2.0"
+const val APP_VERSION = "v1.2.1"
 const val DEFAULT_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
@@ -86,6 +86,8 @@ data class DownloadTask(
     val skipPreview: Boolean = false,
     val includeInMerge: Boolean = true,
     val pagesCrawled: Int = 0,
+    val pagesTotalHint: Int = 0,
+    val parseStatus: String = "",
     val images: List<ImageItem> = emptyList(),
     val cachedImagePaths: List<String> = emptyList(),
     val failedItems: List<FailedImageItem> = emptyList(),

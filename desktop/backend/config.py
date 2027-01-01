@@ -5,7 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 APP_NAME = "ComicVault"
-APP_VERSION = "v1.2.0"
+APP_VERSION = "v1.2.1"
 
 DESKTOP_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = DESKTOP_ROOT / "data"

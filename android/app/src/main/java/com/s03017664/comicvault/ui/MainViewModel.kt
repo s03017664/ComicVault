@@ -325,7 +325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun parseTask(taskId: String) {
         val task = _tasks.value.find { it.id == taskId } ?: return
         val s = _settings.value
-        updateTask(taskId) { it.copy(status = TaskStatus.PARSING, error = "") }
+        updateTask(taskId) { it.copy(status = TaskStatus.PARSING, parseStatus = "正在載入第 1 頁...", error = "") }
         runCatching {
             extractor.extract(
                 startUrl = task.url,
@@ -333,12 +333,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 requestDelaySec = s.requestDelaySec,
                 minWidth = s.minImageWidth,
                 minHeight = s.minImageHeight
-            )
+            ) { curPage, totalHint, imgCount ->
+                val statusText = if (totalHint > 0) {
+                    "正在解析第 $curPage / $totalHint 頁，已累計 $imgCount 張圖片"
+                } else {
+                    "正在解析第 $curPage 頁，已累計 $imgCount 張圖片"
+                }
+                updateTask(taskId) {
+                    it.copy(
+                        pagesCrawled = curPage,
+                        pagesTotalHint = totalHint,
+                        parseStatus = statusText
+                    )
+                }
+            }
         }.onSuccess { res ->
             updateTask(taskId) {
                 it.copy(
                     title = res.title,
                     pagesCrawled = res.pagesCrawled,
+                    pagesTotalHint = res.pagesTotalHint,
+                    parseStatus = "解析完成（共 ${res.pagesCrawled} 頁，${res.images.size} 張圖片）",
                     images = res.images,
                     progressTotal = res.images.count { img -> img.selected },
                     status = if (res.images.isNotEmpty()) TaskStatus.READY_PREVIEW else TaskStatus.ERROR,

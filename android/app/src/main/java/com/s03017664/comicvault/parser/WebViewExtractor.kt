@@ -21,6 +21,7 @@ import kotlin.coroutines.resume
 data class ExtractionResult(
     val title: String,
     val pagesCrawled: Int,
+    val pagesTotalHint: Int,
     val images: List<ImageItem>
 )
 
@@ -35,57 +36,204 @@ class WebViewExtractor(
         maxPages: Int,
         requestDelaySec: Float,
         minWidth: Int,
-        minHeight: Int
+        minHeight: Int,
+        onParseProgress: (currentPage: Int, totalPagesHint: Int, accumulatedImages: Int) -> Unit = { _, _, _ -> }
     ): ExtractionResult {
         val pixivMatch = pixivRegex.find(startUrl)
         if (pixivMatch != null) {
             val fast = extractPixivArtwork(pixivMatch.groupValues[1], startUrl, minWidth, minHeight)
-            if (fast.images.isNotEmpty()) return fast
+            if (fast.images.isNotEmpty()) {
+                onParseProgress(1, 1, fast.images.size)
+                return fast
+            }
         }
 
-        val visited = mutableSetOf<String>()
-        val seenImageUrls = linkedSetOf<String>()
+        return extractMultiPageWithWebView(
+            startUrl = startUrl,
+            maxPages = maxPages.coerceAtLeast(1),
+            requestDelaySec = requestDelaySec,
+            minWidth = minWidth,
+            minHeight = minHeight,
+            onParseProgress = onParseProgress
+        )
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun extractMultiPageWithWebView(
+        startUrl: String,
+        maxPages: Int,
+        requestDelaySec: Float,
+        minWidth: Int,
+        minHeight: Int,
+        onParseProgress: (Int, Int, Int) -> Unit
+    ): ExtractionResult = withContext(Dispatchers.Main) {
+        val webView = WebView(context)
+        webView.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            userAgentString = DEFAULT_USER_AGENT
+            loadsImagesAutomatically = true
+            blockNetworkImage = false
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+        val visitedUrls = mutableSetOf<String>()
+        val seenImgUrls = linkedSetOf<String>()
         val collected = mutableListOf<ImageItem>()
-        var currentUrl: String? = startUrl
         var title = ""
         var pagesCrawled = 0
+        var pagesTotalHint = 0
 
-        while (currentUrl != null && pagesCrawled < maxPages.coerceAtLeast(1)) {
-            if (!visited.add(currentUrl)) break
-            pagesCrawled++
+        try {
+            loadUrlAndWait(webView, startUrl)
 
-            val pageData = loadAndExtractSinglePage(currentUrl)
-            if (title.isBlank() && pageData.title.isNotBlank()) {
-                title = pageData.title
-            }
+            while (pagesCrawled < maxPages) {
+                val currentUrl = webView.url?.takeIf { it.isNotBlank() } ?: startUrl
+                visitedUrls.add(currentUrl)
+                pagesCrawled++
 
-            pageData.images.forEach { raw ->
-                if (seenImageUrls.add(raw.url)) {
-                    val tooSmall = (raw.width in 1 until minWidth) || (raw.height in 1 until minHeight)
-                    collected.add(
-                        raw.copy(
-                            index = collected.size + 1,
-                            referer = currentUrl!!,
-                            selected = !tooSmall
+                // Segmented Auto-Scroll to bottom so all 20+ lazy images load completely
+                autoScrollToBottom(webView)
+
+                val detectedTotal = evalJs(webView, DETECT_TOTAL_PAGES_JS)
+                    .trim('"').toIntOrNull() ?: 0
+                if (detectedTotal > pagesTotalHint) {
+                    pagesTotalHint = detectedTotal
+                }
+
+                val rawExtract = evalJs(webView, DOM_EXTRACT_JS)
+                val pageData = parseExtractedPage(rawExtract)
+                if (title.isBlank() && pageData.title.isNotBlank()) {
+                    title = pageData.title
+                }
+
+                val currentPageImgUrls = mutableSetOf<String>()
+                pageData.images.forEach { raw ->
+                    currentPageImgUrls.add(raw.url)
+                    if (seenImgUrls.add(raw.url)) {
+                        val tooSmall = (raw.width in 1 until minWidth) || (raw.height in 1 until minHeight)
+                        collected.add(
+                            raw.copy(
+                                index = collected.size + 1,
+                                referer = currentUrl,
+                                selected = !tooSmall
+                            )
                         )
-                    )
+                    }
+                }
+
+                val displayTotal = if (pagesTotalHint > 0) minOf(pagesTotalHint, maxPages) else 0
+                onParseProgress(pagesCrawled, displayTotal, collected.size)
+
+                if (pagesCrawled >= maxPages) break
+                if (pagesTotalHint > 0 && pagesCrawled >= pagesTotalHint) break
+
+                // 4-Tier Pagination Advance
+                val stepRaw = evalJs(webView, ADVANCE_PAGINATION_JS)
+                val stepObj = parseJsonObject(stepRaw)
+                val action = stepObj.optString("action", "none")
+
+                when (action) {
+                    "navigate" -> {
+                        val nextUrl = stepObj.optString("url", "")
+                        if (nextUrl.isBlank() || nextUrl in visitedUrls) break
+                        if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
+                        loadUrlAndWait(webView, nextUrl)
+                    }
+                    "clicked" -> {
+                        if (requestDelaySec > 0f) delay((requestDelaySec * 1000).toLong())
+                        val changed = waitForSpaDomChange(webView, currentUrl, currentPageImgUrls)
+                        if (!changed) break
+                    }
+                    else -> break
                 }
             }
-
-            if (pagesCrawled >= maxPages.coerceAtLeast(1)) break
-            val nextUrl = pageData.nextUrl
-            if (nextUrl.isNullOrBlank() || nextUrl in visited) break
-            currentUrl = nextUrl
-            if (requestDelaySec > 0f) {
-                delay((requestDelaySec * 1000).toLong())
-            }
+        } finally {
+            webView.stopLoading()
+            webView.destroy()
         }
 
-        return ExtractionResult(
+        ExtractionResult(
             title = title.ifBlank { startUrl },
             pagesCrawled = pagesCrawled,
+            pagesTotalHint = pagesTotalHint.takeIf { it > 0 } ?: pagesCrawled,
             images = collected
         )
+    }
+
+    private suspend fun loadUrlAndWait(webView: WebView, url: String) {
+        withTimeoutOrNull(25_000L) {
+            suspendCancellableCoroutine<Unit> { cont ->
+                webView.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+                webView.loadUrl(url)
+            }
+        }
+        delay(500L)
+    }
+
+    private suspend fun autoScrollToBottom(webView: WebView) {
+        var stagnant = 0
+        var lastHeight = -1
+        for (step in 0 until 26) {
+            val metricsStr = evalJs(
+                webView,
+                """(function(){
+                    var sh = document.body ? document.body.scrollHeight : document.documentElement.scrollHeight;
+                    window.scrollBy(0, Math.max(500, Math.floor(window.innerHeight * 0.85)));
+                    var atBottom = (window.scrollY + window.innerHeight) >= (sh - 40);
+                    return sh + ":" + (atBottom ? "1" : "0");
+                })();"""
+            ).trim('"')
+            delay(360L)
+            val parts = metricsStr.split(":")
+            val curHeight = parts.getOrNull(0)?.toIntOrNull() ?: 0
+            val atBottom = parts.getOrNull(1) == "1"
+            if (atBottom && curHeight == lastHeight) {
+                stagnant++
+                if (stagnant >= 2) break
+            } else {
+                stagnant = 0
+            }
+            lastHeight = curHeight
+        }
+        evalJs(webView, "window.scrollTo(0, 0); 'ok';")
+        delay(200L)
+    }
+
+    private suspend fun waitForSpaDomChange(
+        webView: WebView,
+        prevUrl: String,
+        prevImgUrls: Set<String>
+    ): Boolean {
+        for (attempt in 0 until 16) {
+            delay(450L)
+            val nowUrl = webView.url.orEmpty()
+            if (nowUrl.isNotBlank() && nowUrl != prevUrl) {
+                delay(600L)
+                return true
+            }
+            val raw = evalJs(
+                webView,
+                "JSON.stringify(Array.from(document.querySelectorAll('img')).map(i => i.getAttribute('data-original') || i.getAttribute('data-src') || i.currentSrc || i.src || '').filter(Boolean));"
+            )
+            val arr = runCatching {
+                val unquoted = JSONObject("{\"v\":$raw}").getString("v")
+                JSONArray(unquoted)
+            }.getOrNull() ?: continue
+            val currentSet = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                currentSet.add(arr.optString(i))
+            }
+            if (currentSet.isNotEmpty() && (currentSet - prevImgUrls).isNotEmpty()) {
+                return true
+            }
+        }
+        return false
     }
 
     private suspend fun extractPixivArtwork(
@@ -153,74 +301,13 @@ class WebViewExtractor(
             }
         }
 
-        ExtractionResult(title = title, pagesCrawled = 1, images = images)
+        ExtractionResult(title = title, pagesCrawled = 1, pagesTotalHint = 1, images = images)
     }
 
-    private data class SinglePageResult(
+    private data class SinglePageData(
         val title: String,
-        val images: List<ImageItem>,
-        val nextUrl: String?
+        val images: List<ImageItem>
     )
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun loadAndExtractSinglePage(url: String): SinglePageResult =
-        withContext(Dispatchers.Main) {
-            val webView = WebView(context)
-            webView.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                userAgentString = DEFAULT_USER_AGENT
-                loadsImagesAutomatically = true
-                blockNetworkImage = false
-            }
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
-
-            try {
-                withTimeoutOrNull(25_000L) {
-                    suspendCancellableCoroutine<Unit> { cont ->
-                        webView.webViewClient = object : WebViewClient() {
-                            override fun onPageFinished(view: WebView?, loadedUrl: String?) {
-                                if (cont.isActive) cont.resume(Unit)
-                            }
-                        }
-                        webView.loadUrl(url)
-                    }
-                }
-
-                // Segmented Auto-Scroll all the way to the bottom until scrollHeight stabilizes
-                var stagnant = 0
-                var lastHeight = -1
-                for (step in 0 until 24) {
-                    val metricsStr = evalJs(
-                        webView,
-                        """(function(){
-                            var sh = document.body ? document.body.scrollHeight : document.documentElement.scrollHeight;
-                            window.scrollBy(0, Math.max(500, Math.floor(window.innerHeight * 0.85)));
-                            var atBottom = (window.scrollY + window.innerHeight) >= (sh - 40);
-                            return sh + ":" + (atBottom ? "1" : "0");
-                        })();"""
-                    ).trim('"')
-                    delay(400L)
-                    val parts = metricsStr.split(":")
-                    val curHeight = parts.getOrNull(0)?.toIntOrNull() ?: 0
-                    val atBottom = parts.getOrNull(1) == "1"
-                    if (atBottom && curHeight == lastHeight) {
-                        stagnant++
-                        if (stagnant >= 2) break
-                    } else {
-                        stagnant = 0
-                    }
-                    lastHeight = curHeight
-                }
-
-                val rawJson = evalJs(webView, DOM_EXTRACT_JS)
-                parseJsResult(rawJson)
-            } finally {
-                webView.stopLoading()
-                webView.destroy()
-            }
-        }
 
     private suspend fun evalJs(webView: WebView, script: String): String {
         return withTimeoutOrNull(8_000L) {
@@ -232,10 +319,14 @@ class WebViewExtractor(
         } ?: "{}"
     }
 
-    private fun parseJsResult(rawJsReturn: String): SinglePageResult {
+    private fun parseJsonObject(rawJsReturn: String): JSONObject {
         val unquoted = runCatching { JSONObject("{\"v\":$rawJsReturn}").getString("v") }
             .getOrDefault(rawJsReturn)
-        val obj = runCatching { JSONObject(unquoted) }.getOrDefault(JSONObject())
+        return runCatching { JSONObject(unquoted) }.getOrDefault(JSONObject())
+    }
+
+    private fun parseExtractedPage(rawJsReturn: String): SinglePageData {
+        val obj = parseJsonObject(rawJsReturn)
         val rawTitle = obj.optString("title", "").trim()
         val rawAuthor = obj.optString("author", "").trim()
         val title = if (rawAuthor.isNotBlank() && rawTitle.isNotBlank() &&
@@ -245,7 +336,6 @@ class WebViewExtractor(
         } else {
             rawTitle
         }
-        val nextUrl = obj.optString("nextUrl", "").ifBlank { null }
         val arr = obj.optJSONArray("images") ?: JSONArray()
         val list = mutableListOf<ImageItem>()
         for (i in 0 until arr.length()) {
@@ -263,10 +353,158 @@ class WebViewExtractor(
                 )
             }
         }
-        return SinglePageResult(title = title, images = list, nextUrl = nextUrl)
+        return SinglePageData(title = title, images = list)
     }
 
     companion object {
+        private val DETECT_TOTAL_PAGES_JS = """
+            (function() {
+                var maxPage = 0;
+                for (var sel of document.querySelectorAll('select')) {
+                    var meta = ((sel.name || '') + ' ' + (sel.id || '') + ' ' + (sel.className || '') + ' ' +
+                        (sel.getAttribute('aria-label') || '') + ' ' +
+                        (sel.parentElement ? (sel.parentElement.innerText || '').slice(0, 60) : '')).toLowerCase();
+                    var opts = Array.from(sel.options || []);
+                    var numOpts = opts.filter(function(o){ return /^\s*(第?\s*)?\d+(\s*[頁页])?\s*$/.test((o.text || o.value || '').trim()); });
+                    if ((opts.length >= 2 && numOpts.length >= Math.max(2, opts.length * 0.7)) || /跳到|頁|页|page|goto/.test(meta)) {
+                        if (opts.length > maxPage) maxPage = opts.length;
+                    }
+                }
+                var containers = Array.from(document.querySelectorAll('nav, .pagination, .pager, .pages, .page-nav, .page-numbers, [class*="paginat"], [class*="pager"], [id*="pag"]'));
+                var roots = containers.length ? containers : [document.body];
+                for (var root of roots) {
+                    if (!root) continue;
+                    for (var el of root.querySelectorAll('a, button, span, li')) {
+                        var t = (el.innerText || el.textContent || '').trim();
+                        if (/^\d{1,4}$/.test(t)) {
+                            var n = parseInt(t, 10);
+                            if (n > maxPage && n <= 2000) maxPage = n;
+                        }
+                    }
+                }
+                return String(maxPage);
+            })();
+        """.trimIndent()
+
+        private val ADVANCE_PAGINATION_JS = """
+            (function() {
+                var isDisabled = function(el) {
+                    if (!el) return true;
+                    if (el.disabled) return true;
+                    if (el.getAttribute('aria-disabled') === 'true') return true;
+                    var cls = (el.className || '').toString().toLowerCase();
+                    if (/\b(disabled|inactive|is-disabled)\b/.test(cls)) return true;
+                    var pCls = (el.parentElement && el.parentElement.className ? el.parentElement.className.toString().toLowerCase() : '');
+                    if (/\b(disabled|is-disabled)\b/.test(pCls)) return true;
+                    var st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return true;
+                    return false;
+                };
+                var getHref = function(el) {
+                    if (!el) return null;
+                    var a = (el.tagName || '').toUpperCase() === 'A' ? el : (el.querySelector && el.querySelector('a[href]'));
+                    if (!a) return null;
+                    var raw = (a.getAttribute('href') || '').trim();
+                    if (!raw || raw === '#' || raw.toLowerCase().indexOf('javascript:') === 0) return null;
+                    try {
+                        var abs = new URL(raw, window.location.href).href;
+                        return abs === window.location.href ? null : abs;
+                    } catch (e) { return null; }
+                };
+
+                // Priority 1: rel=next & standard/symbol Next buttons
+                var lr = document.querySelector('link[rel="next"]');
+                if (lr && lr.href && lr.href !== window.location.href) {
+                    return JSON.stringify({ action: 'navigate', url: lr.href });
+                }
+                var ar = document.querySelector('a[rel="next"]');
+                if (ar && !isDisabled(ar)) {
+                    var h = getHref(ar);
+                    if (h) return JSON.stringify({ action: 'navigate', url: h });
+                    ar.click();
+                    return JSON.stringify({ action: 'clicked' });
+                }
+                var pats = [/^下一[頁页]$/i, /下一[頁页]/i, /^次へ$/, /^next(\s*page)?$/i, /^>$/, /^›$/, /^»$/, /^→$/];
+                for (var el of document.querySelectorAll('a, button, [role="button"]')) {
+                    if (isDisabled(el)) continue;
+                    var t = (el.innerText || el.textContent || '').trim();
+                    var aria = (el.getAttribute('aria-label') || '').trim();
+                    var title = (el.getAttribute('title') || '').trim();
+                    var cls = (el.className || '').toString().toLowerCase();
+                    var matched = pats.some(function(p){ return p.test(t) || p.test(aria) || p.test(title); }) ||
+                        (/\bnext\b/.test(cls) && !/\bprev\b/.test(cls) && t.length <= 20);
+                    if (!matched) continue;
+                    var href = getHref(el);
+                    if (href) return JSON.stringify({ action: 'navigate', url: href });
+                    el.click();
+                    return JSON.stringify({ action: 'clicked' });
+                }
+
+                // Priority 2: Active/current page number + 1
+                var containers = document.querySelectorAll('nav, .pagination, .pager, .pages, .page-nav, .page-numbers, [class*="paginat"], [class*="pager"], [id*="pag"]');
+                for (var c of containers) {
+                    var activeEl = null, curNum = null;
+                    for (var item of c.querySelectorAll('a, button, span, strong, em, li')) {
+                        var txt = (item.innerText || item.textContent || '').trim();
+                        if (!/^\d{1,4}$/.test(txt)) continue;
+                        var ic = (item.className || '').toString().toLowerCase();
+                        var isCur = item.getAttribute('aria-current') === 'page' ||
+                            /\b(active|current|selected|on|now|is-active|is-current)\b/.test(ic) ||
+                            item.tagName === 'STRONG' || item.tagName === 'EM' ||
+                            (item.tagName === 'SPAN' && !item.querySelector('a'));
+                        if (isCur) { activeEl = item; curNum = parseInt(txt, 10); break; }
+                    }
+                    if (curNum !== null) {
+                        var targetText = String(curNum + 1);
+                        var sib = activeEl && activeEl.nextElementSibling;
+                        if (sib && !isDisabled(sib) && (sib.innerText || sib.textContent || '').trim() === targetText) {
+                            var sh = getHref(sib);
+                            if (sh) return JSON.stringify({ action: 'navigate', url: sh });
+                            (sib.querySelector('a, button') || sib).click();
+                            return JSON.stringify({ action: 'clicked' });
+                        }
+                        for (var btn of c.querySelectorAll('a, button')) {
+                            if (isDisabled(btn)) continue;
+                            if ((btn.innerText || btn.textContent || '').trim() === targetText) {
+                                var bh = getHref(btn);
+                                if (bh) return JSON.stringify({ action: 'navigate', url: bh });
+                                btn.click();
+                                return JSON.stringify({ action: 'clicked' });
+                            }
+                        }
+                    }
+                }
+
+                // Priority 3: "跳到頁數" <select> dropdown
+                for (var sel of document.querySelectorAll('select')) {
+                    if (isDisabled(sel)) continue;
+                    var opts = Array.from(sel.options || []);
+                    if (opts.length < 2) continue;
+                    var meta = ((sel.name || '') + ' ' + (sel.id || '') + ' ' + (sel.className || '') + ' ' +
+                        (sel.getAttribute('aria-label') || '') + ' ' +
+                        (sel.parentElement ? (sel.parentElement.innerText || '').slice(0, 60) : '')).toLowerCase();
+                    var numOpts = opts.filter(function(o){ return /^\s*(第?\s*)?\d+(\s*[頁页])?\s*$/.test((o.text || o.value || '').trim()); });
+                    if (numOpts.length < Math.max(2, opts.length * 0.7) && !/跳到|頁|页|page|goto/.test(meta)) continue;
+                    var nextIdx = sel.selectedIndex + 1;
+                    if (nextIdx >= 0 && nextIdx < opts.length) {
+                        var nextVal = (opts[nextIdx].value || '').trim();
+                        if (/^(https?:\/\/|\/)/i.test(nextVal)) {
+                            try {
+                                var absUrl = new URL(nextVal, window.location.href).href;
+                                if (absUrl !== window.location.href) return JSON.stringify({ action: 'navigate', url: absUrl });
+                            } catch (e) {}
+                        }
+                        sel.selectedIndex = nextIdx;
+                        sel.value = opts[nextIdx].value;
+                        sel.dispatchEvent(new Event('input', { bubbles: true }));
+                        sel.dispatchEvent(new Event('change', { bubbles: true }));
+                        return JSON.stringify({ action: 'clicked' });
+                    }
+                }
+                return JSON.stringify({ action: 'none' });
+            })();
+        """.trimIndent()
+
         private val DOM_EXTRACT_JS = """
             (function() {
                 const parseSrcset = (srcset) => {
@@ -310,22 +548,8 @@ class WebViewExtractor(
                         alt: img.getAttribute('alt') || ''
                     });
                 }
-                let nextUrl = null;
-                const lr = document.querySelector('link[rel="next"], a[rel="next"]');
-                if (lr && lr.href) nextUrl = lr.href;
-                if (!nextUrl) {
-                    const pats = [/^下一[頁页]$/i, /^次へ$/i, /^next(\s*page)?$/i, /^>$/, /^»$/];
-                    for (const a of document.querySelectorAll('a[href]')) {
-                        const t = (a.innerText || a.textContent || '').trim();
-                        const aria = (a.getAttribute('aria-label') || '').trim();
-                        if (pats.some(p => p.test(t) || p.test(aria)) && !a.href.startsWith('javascript:')) {
-                            nextUrl = a.href;
-                            break;
-                        }
-                    }
-                }
                 const author = (document.querySelector('meta[name="author"]')?.getAttribute('content') || '').trim();
-                return JSON.stringify({ title: document.title || '', author, images, nextUrl });
+                return JSON.stringify({ title: document.title || '', author, images });
             })();
         """.trimIndent()
     }
