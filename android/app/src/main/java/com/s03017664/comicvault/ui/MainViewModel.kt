@@ -234,6 +234,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         DownloadForegroundService.stop(app)
     }
 
+    fun enqueueTemplateTask(
+        templateUrl: String,
+        startPage: Int,
+        endPage: Int,
+        skipPreviewOverride: Boolean,
+        outputModeOverride: OutputMode
+    ) {
+        val tpl = templateUrl.trim()
+        if (!tpl.contains("{page}")) {
+            _statusBanner.value = "範本網址必須包含 {page} 佔位符"
+            return
+        }
+        val s = startPage.coerceAtLeast(1)
+        val e = endPage.coerceAtLeast(s).coerceAtMost(s + 499)
+        val expanded = (s..e).map { p -> tpl.replace("{page}", p.toString()) }
+
+        val task = DownloadTask(
+            id = UUID.randomUUID().toString().take(8),
+            url = expanded.first(),
+            title = "$tpl ($s-$e 頁)",
+            status = TaskStatus.QUEUED,
+            skipPreview = skipPreviewOverride,
+            includeInMerge = true,
+            explicitPageUrls = expanded,
+            pagesTotalHint = expanded.size
+        )
+        _tasks.update { it + task }
+        if (_selectedTaskId.value == null) _selectedTaskId.value = task.id
+
+        viewModelScope.launch {
+            parseTask(task.id)
+            val parsed = _tasks.value.find { it.id == task.id }
+            if (parsed != null && parsed.status == TaskStatus.READY_PREVIEW && parsed.skipPreview) {
+                downloadTask(task.id, outputModeOverride, _settings.value.pdfQualityMode)
+            }
+        }
+    }
+
     fun clearTasks() {
         _tasks.value = emptyList()
         _selectedTaskId.value = null
@@ -332,7 +370,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 maxPages = s.maxPages,
                 requestDelaySec = s.requestDelaySec,
                 minWidth = s.minImageWidth,
-                minHeight = s.minImageHeight
+                minHeight = s.minImageHeight,
+                explicitPageUrls = task.explicitPageUrls
             ) { curPage, totalHint, imgCount ->
                 val statusText = if (totalHint > 0) {
                     "正在解析第 $curPage / $totalHint 頁，已累計 $imgCount 張圖片"

@@ -55,6 +55,9 @@ fun QueueAndPreviewScreen(
                     onEnqueue = { text, skip, outMode, batchMode, combinedName, delTemp ->
                         vm.enqueueUrls(text, skip, outMode, batchMode, combinedName, delTemp)
                     },
+                    onEnqueueTemplate = { tpl, startP, endP, skip, outMode ->
+                        vm.enqueueTemplateTask(tpl, startP, endP, skip, outMode)
+                    },
                     onClear = { vm.clearTasks() },
                     onSelectTask = { vm.selectTask(it) },
                     onRetry = { vm.retryTask(it) },
@@ -106,6 +109,9 @@ fun QueueAndPreviewScreen(
                     onEnqueue = { text, skip, outMode, batchMode, combinedName, delTemp ->
                         vm.enqueueUrls(text, skip, outMode, batchMode, combinedName, delTemp)
                     },
+                    onEnqueueTemplate = { tpl, startP, endP, skip, outMode ->
+                        vm.enqueueTemplateTask(tpl, startP, endP, skip, outMode)
+                    },
                     onClear = { vm.clearTasks() },
                     onSelectTask = {
                         vm.selectTask(it)
@@ -130,6 +136,7 @@ private fun QueuePane(
     activeTaskId: String?,
     settings: AppSettings,
     onEnqueue: (String, Boolean, OutputMode, PdfBatchMode, String, Boolean) -> Unit,
+    onEnqueueTemplate: (String, Int, Int, Boolean, OutputMode) -> Unit,
     onClear: () -> Unit,
     onSelectTask: (String) -> Unit,
     onRetry: (String) -> Unit,
@@ -144,6 +151,10 @@ private fun QueuePane(
     var pdfBatchMode by remember(settings.pdfBatchMode) { mutableStateOf(settings.pdfBatchMode) }
     var combinedPdfName by remember { mutableStateOf("ComicVault_Batch_Combined") }
     var deleteTemp by remember(settings.deleteTempAfterPdf) { mutableStateOf(settings.deleteTempAfterPdf) }
+    var showTemplateExpander by remember { mutableStateOf(false) }
+    var templateUrl by remember { mutableStateOf("") }
+    var templateStart by remember { mutableStateOf("1") }
+    var templateEnd by remember { mutableStateOf("13") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -219,6 +230,54 @@ private fun QueuePane(
                             Text("開始解析／加入佇列")
                         }
                         OutlinedButton(onClick = onClear) { Text("清空") }
+                    }
+
+                    // Collapsible Manual Page-Range Template Expander
+                    TextButton(
+                        onClick = { showTemplateExpander = !showTemplateExpander },
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text(
+                            if (showTemplateExpander) "▼ 收合：頁數範本展開（手動保底）" else "▶ 展開：頁數範本展開（手動指定頁數範圍）",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                    if (showTemplateExpander) {
+                        OutlinedTextField(
+                            value = templateUrl,
+                            onValueChange = { templateUrl = it },
+                            label = { Text("含 {page} 網址範本") },
+                            placeholder = { Text("https://example.com/D/{page}?id=709944") },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = templateStart,
+                                onValueChange = { templateStart = it.filter { ch -> ch.isDigit() } },
+                                label = { Text("起始頁") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                            OutlinedTextField(
+                                value = templateEnd,
+                                onValueChange = { templateEnd = it.filter { ch -> ch.isDigit() } },
+                                label = { Text("結束頁") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                val s = templateStart.toIntOrNull() ?: 1
+                                val e = templateEnd.toIntOrNull() ?: s
+                                onEnqueueTemplate(templateUrl, s, e, skipPreview, outputMode)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                        ) {
+                            Text("依頁數範圍建立單一漫畫任務")
+                        }
                     }
                 }
             }

@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ComicVault v1.2.1</title>
+  <title>ComicVault v1.2.2</title>
   <link rel="manifest" href="/manifest.json" />
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=1.2.2" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="brand-logo">CV</span>
-      <h1>ComicVault <span class="version-badge">v1.2.1</span></h1>
+      <h1>ComicVault <span class="version-badge">v1.2.2</span></h1>
     </div>
     <nav class="tabs" id="mainTabs">
       <button class="tab-btn active" data-tab="queue">批次下載</button>
@@ -73,6 +73,28 @@
               <button id="enqueueBtn" class="btn btn-primary">開始解析／加入佇列</button>
               <button id="clearTasksBtn" class="btn btn-ghost">清空佇列</button>
             </div>
+
+            <!-- Collapsible Manual Page-Range Template Expander -->
+            <details class="sub-panel" style="margin-top:12px;">
+              <summary style="cursor:pointer;font-weight:600;font-size:13px;">🧩 頁數範本展開（手動指定頁數範圍保底工具）</summary>
+              <div style="margin-top:10px;">
+                <div class="form-group" style="margin-bottom:8px;">
+                  <label>含 <code>{page}</code> 佔位符的網址範本</label>
+                  <input type="text" id="templateUrlInput" placeholder="例如：https://example.com/D/{page}?id=709944" />
+                </div>
+                <div class="form-row" style="margin-top:0;">
+                  <div class="form-group" style="margin-bottom:8px;">
+                    <label>起始頁</label>
+                    <input type="number" id="templateStartPage" min="1" value="1" />
+                  </div>
+                  <div class="form-group" style="margin-bottom:8px;">
+                    <label>結束頁</label>
+                    <input type="number" id="templateEndPage" min="1" value="13" />
+                  </div>
+                </div>
+                <button id="enqueueTemplateBtn" class="btn btn-accent btn-sm">依頁數範圍建立單一漫畫任務（全部合併為同一本）</button>
+              </div>
+            </details>
           </div>
 
           <div class="card">
@@ -297,6 +319,6 @@
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=1.2.2"></script>
 </body>
 </html>

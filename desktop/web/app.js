@@ -544,6 +544,32 @@ async function bindEvents() {
     $('urlInput').value = '';
   });
 
+  $('enqueueTemplateBtn').addEventListener('click', async () => {
+    const tpl = $('templateUrlInput').value.trim();
+    const startPage = Number($('templateStartPage').value) || 1;
+    const endPage = Number($('templateEndPage').value) || startPage;
+    if (!tpl || !tpl.includes('{page}')) {
+      alert('請輸入包含 {page} 佔位符的網址範本（例如 https://example.com/D/{page}?id=709944）');
+      return;
+    }
+    try {
+      const task = await api('/api/tasks/enqueue-template', {
+        method: 'POST',
+        body: JSON.stringify({
+          template_url: tpl,
+          start_page: startPage,
+          end_page: endPage,
+          skip_preview: $('skipPreviewCheck').checked,
+          output_mode: $('quickOutputMode').value,
+          delete_temp_after_pdf: $('batchDeleteTempCheck').checked,
+        }),
+      });
+      if (task && !state.activeTaskId) state.activeTaskId = task.id;
+    } catch (e) {
+      alert(e.message);
+    }
+  });
+
   $('combineQueuePdfBtn').addEventListener('click', async () => {
     const selectedIds = state.tasks
       .filter((t) => t.include_in_merge !== false)
@@ -751,7 +777,7 @@ async function bindEvents() {
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `ComicVault-v1.2.1-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ComicVault-v1.2.2-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     $('backupStatus').textContent = '已匯出備份檔案！';
   });
@@ -776,6 +802,6 @@ async function bindEvents() {
   await bindEvents();
   connectWebSocket();
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js').then((reg) => reg.update()).catch(() => {});
   }
 })();

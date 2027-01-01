@@ -35,6 +35,7 @@ from .history_backup import (
     save_history,
 )
 from .parser.extractor import extract_images_from_url
+from .parser.pagination import expand_page_template
 from .pdf_merger import (
     inspect_pdf,
     merge_batch_chapters_to_single_pdf,
@@ -53,6 +54,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def no_cache_frontend_assets(request, call_next):
+    response = await call_next(request)
+    path = request.url.path.lower()
+    if path == "/" or path.endswith((".html", ".js", ".css", ".json")):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return response
 
 
 class ConnectionHub:
@@ -92,6 +102,15 @@ class EnqueueRequest(BaseModel):
     output_mode: str | None = None
     pdf_batch_mode: str | None = None  # "individual" | "combined"
     combined_pdf_name: str | None = None
+    delete_temp_after_pdf: bool | None = None
+
+
+class EnqueueTemplateRequest(BaseModel):
+    template_url: str
+    start_page: int = 1
+    end_page: int = 10
+    skip_preview: bool | None = None
+    output_mode: str | None = None
     delete_temp_after_pdf: bool | None = None
 
 
@@ -384,6 +403,66 @@ async def api_combine_tasks_pdf(req: CombineTasksRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/api/tasks/enqueue-template")
+async def api_enqueue_template(req: EnqueueTemplateRequest) -> dict[str, Any]:
+    """Expands a {page} template URL from start_page..end_page as ONE single comic task."""
+    settings = load_settings()
+    try:
+        expanded_urls = expand_page_template(req.template_url, req.start_page, req.end_page)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    skip_preview = (
+        req.skip_preview
+        if req.skip_preview is not None
+        else settings.skip_preview_for_batch
+    )
+    output_mode = req.output_mode or settings.output_mode
+    delete_temp = (
+        req.delete_temp_after_pdf
+        if req.delete_temp_after_pdf is not None
+        else settings.delete_temp_after_pdf
+    )
+
+    task_id = uuid.uuid4().hex[:10]
+    task = {
+        "id": task_id,
+        "url": expanded_urls[0],
+        "title": f"{req.template_url} ({req.start_page}-{req.end_page} 頁)",
+        "status": "queued",
+        "already_downloaded": False,
+        "skip_preview": skip_preview,
+        "include_in_merge": True,
+        "explicit_page_urls": expanded_urls,
+        "pages_crawled": 0,
+        "pages_total_hint": len(expanded_urls),
+        "parse_status": "",
+        "images": [],
+        "downloaded_files": [],
+        "failed_items": [],
+        "target_dir": "",
+        "cookie_header": "",
+        "progress_current": 0,
+        "progress_total": 0,
+        "success_count": 0,
+        "fail_count": 0,
+        "output_path": "",
+        "error": "",
+    }
+    TASKS[task_id] = task
+    TASK_ORDER.append(task_id)
+    await hub.broadcast({"type": "tasks_updated", "tasks": ordered_tasks()})
+    asyncio.create_task(
+        _process_queued_tasks(
+            [task_id],
+            output_mode=output_mode,
+            pdf_batch_mode="individual",
+            delete_temp=delete_temp,
+        )
+    )
+    return task
+
+
 @app.post("/api/tasks/enqueue")
 async def api_enqueue_tasks(req: EnqueueRequest) -> list[dict[str, Any]]:
     settings = load_settings()
@@ -534,6 +613,7 @@ async def _parse_single_task(task: dict[str, Any], settings: AppSettings) -> Non
             min_height=settings.min_image_height,
             user_agent=settings.user_agent,
             on_parse_progress=on_parse_prog,
+            explicit_page_urls=task.get("explicit_page_urls"),
         )
         task["title"] = result.get("title") or task["url"]
         task["pages_crawled"] = result.get("pages_crawled", 1)

@@ -1,5 +1,5 @@
-const CACHE_NAME = 'comicvault-v1.2.1';
-const ASSETS = ['/', '/index.html', '/styles.css', '/app.js', '/manifest.json'];
+const CACHE_NAME = 'comicvault-v1.2.2';
+const ASSETS = ['/', '/index.html', '/styles.css?v=1.2.2', '/app.js?v=1.2.2', '/manifest.json'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -21,6 +21,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(event.request, { cache: 'no-store' })
+      .then((resp) => {
+        const clone = resp.clone();
+        caches.open(CACHE_NAME).then((c) => c.put(event.request, clone)).catch(() => {});
+        return resp;
+      })
+      .catch(() => caches.match(event.request))
   );
 });
