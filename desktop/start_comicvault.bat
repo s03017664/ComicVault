@@ -22,7 +22,7 @@ if not exist "venv\Scripts\python.exe" (
         pause
         exit /b 1
     )
-    echo [2/3] Installing Python dependencies...
+    echo [2/3] Upgrading pip and installing dependencies...
     venv\Scripts\python.exe -m pip install --upgrade pip
     venv\Scripts\pip.exe install -r requirements.txt
     if errorlevel 1 (
@@ -33,10 +33,12 @@ if not exist "venv\Scripts\python.exe" (
     echo [3/3] Installing Playwright Chromium browser...
     venv\Scripts\playwright.exe install chromium
 ) else (
-    venv\Scripts\python.exe -c "import pypdf" >nul 2>nul
+    echo Checking and syncing Python dependencies from requirements.txt...
+    venv\Scripts\pip.exe install -q -r requirements.txt
     if errorlevel 1 (
-        echo Updating dependencies for ComicVault v1.1.0...
-        venv\Scripts\pip.exe install -r requirements.txt
+        echo [ERROR] Failed to update dependencies from requirements.txt.
+        pause
+        exit /b 1
     )
 )
 
