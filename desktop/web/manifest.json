@@ -1,0 +1,11 @@
+{
+  "name": "ComicVault v1.0.0",
+  "short_name": "ComicVault",
+  "version": "1.0.0",
+  "description": "跨平台網頁圖片批次下載與 PDF 合併工具",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1117",
+  "theme_color": "#6366f1",
+  "icons": []
+}

@@ -1,0 +1,35 @@
+# Signing & Secrets (NEVER commit)
+*.jks
+*.keystore
+signing.env
+KEYSTORE_BASE64.txt
+local.properties
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/captures/
+android/.idea/
+android/*.iml
+*.apk
+*.aab
+
+# Desktop Python & Runtime Data
+desktop/venv/
+desktop/.venv/
+desktop/__pycache__/
+**/__pycache__/
+*.py[cod]
+desktop/data/browser_profile/
+desktop/data/downloads/
+desktop/data/*.db
+desktop/data/*.sqlite
+desktop/data/settings.json
+desktop/data/history.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

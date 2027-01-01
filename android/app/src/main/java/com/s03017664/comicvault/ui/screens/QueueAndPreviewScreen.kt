@@ -1,0 +1,364 @@
+package com.s03017664.comicvault.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.s03017664.comicvault.data.AppSettings
+import com.s03017664.comicvault.data.DownloadTask
+import com.s03017664.comicvault.data.OutputMode
+import com.s03017664.comicvault.data.TaskStatus
+import com.s03017664.comicvault.ui.MainViewModel
+
+@Composable
+fun QueueAndPreviewScreen(
+    vm: MainViewModel,
+    isExpandedScreen: Boolean
+) {
+    val tasks by vm.tasks.collectAsState()
+    val selectedTaskId by vm.selectedTaskId.collectAsState()
+    val settings by vm.settings.collectAsState()
+    val activeTask = tasks.find { it.id == selectedTaskId }
+
+    var showCompactPreview by remember { mutableStateOf(false) }
+
+    if (isExpandedScreen) {
+        // Two-column adaptive layout for Galaxy Z Fold 7 unfolded / Tablet
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(modifier = Modifier.weight(0.45f)) {
+                QueuePane(
+                    tasks = tasks,
+                    activeTaskId = selectedTaskId,
+                    settings = settings,
+                    onEnqueue = { text, skip -> vm.enqueueUrls(text, skip) },
+                    onClear = { vm.clearTasks() },
+                    onSelectTask = { vm.selectTask(it) },
+                    onRetry = { vm.retryTask(it) }
+                )
+            }
+            Box(modifier = Modifier.weight(0.55f)) {
+                PreviewPane(
+                    task = activeTask,
+                    showBack = false,
+                    onBack = {},
+                    onToggleImage = { url -> activeTask?.let { vm.toggleImageSelection(it.id, url) } },
+                    onSelectAll = { activeTask?.let { vm.setAllImagesSelected(it.id, true) } },
+                    onDeselectAll = { activeTask?.let { vm.setAllImagesSelected(it.id, false) } },
+                    onFilterSmall = { activeTask?.let { vm.filterSmallImages(it.id) } },
+                    onDownloadFolder = { activeTask?.let { vm.startDownload(it.id, OutputMode.FOLDER) } },
+                    onDownloadPdf = { activeTask?.let { vm.startDownload(it.id, OutputMode.PDF) } }
+                )
+            }
+        }
+    } else {
+        // Single-column layout for Phone / Z Fold 7 folded
+        if (showCompactPreview && activeTask != null) {
+            Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                PreviewPane(
+                    task = activeTask,
+                    showBack = true,
+                    onBack = { showCompactPreview = false },
+                    onToggleImage = { url -> vm.toggleImageSelection(activeTask.id, url) },
+                    onSelectAll = { vm.setAllImagesSelected(activeTask.id, true) },
+                    onDeselectAll = { vm.setAllImagesSelected(activeTask.id, false) },
+                    onFilterSmall = { vm.filterSmallImages(activeTask.id) },
+                    onDownloadFolder = { vm.startDownload(activeTask.id, OutputMode.FOLDER) },
+                    onDownloadPdf = { vm.startDownload(activeTask.id, OutputMode.PDF) }
+                )
+            }
+        } else {
+            Box(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                QueuePane(
+                    tasks = tasks,
+                    activeTaskId = selectedTaskId,
+                    settings = settings,
+                    onEnqueue = { text, skip -> vm.enqueueUrls(text, skip) },
+                    onClear = { vm.clearTasks() },
+                    onSelectTask = {
+                        vm.selectTask(it)
+                        showCompactPreview = true
+                    },
+                    onRetry = { vm.retryTask(it) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueuePane(
+    tasks: List<DownloadTask>,
+    activeTaskId: String?,
+    settings: AppSettings,
+    onEnqueue: (String, Boolean) -> Unit,
+    onClear: () -> Unit,
+    onSelectTask: (String) -> Unit,
+    onRetry: (String) -> Unit
+) {
+    var urlInput by remember { mutableStateOf("") }
+    var skipPreview by remember(settings.skipPreviewForBatch) {
+        mutableStateOf(settings.skipPreviewForBatch)
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("批次網址輸入（每行一條）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 100.dp),
+                        placeholder = { Text("貼上網頁或 Pixiv / DMM 連結...") },
+                        maxLines = 6
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = skipPreview, onCheckedChange = { skipPreview = it })
+                        Text("批次任務免預覽直接下載", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (urlInput.isNotBlank()) {
+                                    onEnqueue(urlInput, skipPreview)
+                                    urlInput = ""
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("開始解析／加入佇列")
+                        }
+                        OutlinedButton(onClick = onClear) {
+                            Text("清空")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (tasks.isEmpty()) {
+            item {
+                Text(
+                    "尚未加入下載任務。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+        } else {
+            items(tasks, key = { it.id }) { task ->
+                val isSelected = task.id == activeTaskId
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelectTask(task.id) },
+                    border = if (isSelected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(task.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            task.url,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AssistChip(onClick = { onSelectTask(task.id) }, label = { Text(statusLabel(task.status)) })
+                            Text("${task.images.size} 張 / ${task.pagesCrawled} 頁", style = MaterialTheme.typography.bodySmall)
+                            if (task.alreadyDownloaded) {
+                                Text("曾下載過", color = Color(0xFFF59E0B), style = MaterialTheme.typography.labelSmall)
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                            if (task.status == TaskStatus.ERROR) {
+                                IconButton(onClick = { onRetry(task.id) }) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "重試")
+                                }
+                            }
+                        }
+                        if (task.progressTotal > 0 && task.status == TaskStatus.DOWNLOADING) {
+                            LinearProgressIndicator(
+                                progress = { task.progressCurrent.toFloat() / task.progressTotal.coerceAtLeast(1) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Text(
+                                "進度 ${task.progressCurrent}/${task.progressTotal}（成功 ${task.successCount}，失敗 ${task.failCount}）",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        if (task.outputSummary.isNotBlank()) {
+                            Text("輸出：${task.outputSummary}", color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (task.error.isNotBlank()) {
+                            Text(task.error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewPane(
+    task: DownloadTask?,
+    showBack: Boolean,
+    onBack: () -> Unit,
+    onToggleImage: (String) -> Unit,
+    onSelectAll: () -> Unit,
+    onDeselectAll: () -> Unit,
+    onFilterSmall: () -> Unit,
+    onDownloadFolder: () -> Unit,
+    onDownloadPdf: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxSize(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (showBack) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                }
+                Text(
+                    text = task?.title ?: "圖片預覽與篩選",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (task == null || task.images.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        if (task?.status == TaskStatus.PARSING) "正在解析頁面圖片..." else "點擊已解析的任務即可預覽與勾選圖片",
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                    )
+                }
+                return@Column
+            }
+
+            val selectedCount = task.images.count { it.selected }
+            Text(
+                "共 ${task.images.size} 張（已勾選 $selectedCount 張）",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = onSelectAll, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text("全選", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(onClick = onDeselectAll, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text("全不選", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(onClick = onFilterSmall, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                    Text("過濾小圖", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = onDownloadFolder, modifier = Modifier.weight(1f)) {
+                    Text("下載至資料夾")
+                }
+                Button(
+                    onClick = onDownloadPdf,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                ) {
+                    Text("一鍵合併 PDF")
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 115.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(task.images, key = { it.url }) { img ->
+                    Box(
+                        modifier = Modifier
+                            .aspectRatio(0.75f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { onToggleImage(img.url) }
+                    ) {
+                        AsyncImage(
+                            model = img.url,
+                            contentDescription = img.alt,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (img.selected) {
+                            Icon(
+                                Icons.Default.CheckCircle,
+                                contentDescription = "已選取",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(22.dp)
+                            )
+                        }
+                        Text(
+                            text = String.format("#%03d", img.index),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .background(Color.Black.copy(alpha = 0.6f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun statusLabel(status: TaskStatus): String = when (status) {
+    TaskStatus.QUEUED -> "排隊中"
+    TaskStatus.PARSING -> "解析中"
+    TaskStatus.READY_PREVIEW -> "待預覽"
+    TaskStatus.DOWNLOADING -> "下載中"
+    TaskStatus.MERGING -> "合併 PDF"
+    TaskStatus.DONE -> "已完成"
+    TaskStatus.ERROR -> "失敗"
+}

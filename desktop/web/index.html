@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ComicVault v1.0.0</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">CV</span>
+      <h1>ComicVault <span class="version-badge">v1.0.0</span></h1>
+    </div>
+    <nav class="tabs" id="mainTabs">
+      <button class="tab-btn active" data-tab="queue">批次下載</button>
+      <button class="tab-btn" data-tab="login">登入管理</button>
+      <button class="tab-btn" data-tab="history">歷史紀錄</button>
+      <button class="tab-btn" data-tab="settings">設定與備份</button>
+    </nav>
+    <div class="topbar-actions">
+      <button id="themeToggleBtn" class="btn btn-ghost" title="切換深色／淺色模式">🌙</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB: QUEUE & PREVIEW -->
+    <section id="tab-queue" class="tab-panel active">
+      <div class="split-layout">
+        <div class="panel-left">
+          <div class="card">
+            <h2>新增下載連結（支援多筆每行一條）</h2>
+            <textarea id="urlInput" rows="5" placeholder="貼上網頁或 Pixiv / DMM 作品網址（每行一條）...&#10;例如：https://www.pixiv.net/artworks/12345678"></textarea>
+            <div class="controls-row">
+              <label class="checkbox-label">
+                <input type="checkbox" id="skipPreviewCheck" />
+                <span>批次任務免預覽直接下載</span>
+              </label>
+              <select id="quickOutputMode">
+                <option value="folder">輸出：儲存至資料夾</option>
+                <option value="pdf">輸出：合併為單一 PDF</option>
+              </select>
+            </div>
+            <div class="actions-row">
+              <button id="enqueueBtn" class="btn btn-primary">開始解析／加入佇列</button>
+              <button id="clearTasksBtn" class="btn btn-ghost">清空佇列</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>下載任務佇列</h2>
+              <span id="queueCountBadge" class="badge">0</span>
+            </div>
+            <div id="taskList" class="task-list">
+              <p class="empty-hint">尚未加入任務。請在上方貼上網址並開始解析。</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-right">
+          <div class="card preview-card">
+            <div class="card-header">
+              <h2 id="previewTitle">圖片預覽與篩選</h2>
+              <div class="preview-toolbar" id="previewToolbar" style="display:none;">
+                <button id="selectAllBtn" class="btn btn-sm">全選</button>
+                <button id="deselectAllBtn" class="btn btn-sm">全不選</button>
+                <button id="filterSmallBtn" class="btn btn-sm">過濾小圖</button>
+                <button id="confirmFolderBtn" class="btn btn-primary btn-sm">下載資料夾</button>
+                <button id="confirmPdfBtn" class="btn btn-accent btn-sm">合併為 PDF</button>
+              </div>
+            </div>
+            <div id="previewMeta" class="preview-meta"></div>
+            <div id="previewGrid" class="preview-grid">
+              <p class="empty-hint">點擊左側已完成解析的任務，即可在此預覽並篩選圖片。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: LOGIN & SESSION -->
+    <section id="tab-login" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>內建瀏覽器持久化登入（推薦）</h2>
+          <p class="desc">點擊下方按鈕將開啟本機瀏覽器視窗，完成登入（支援 2FA 與人機驗證）後關閉視窗即可自動保存登入狀態。</p>
+          <div class="quick-sites">
+            <button class="btn btn-primary" data-login-url="https://accounts.pixiv.net/login">開啟 Pixiv 登入視窗</button>
+            <button class="btn btn-primary" data-login-url="https://accounts.dmm.co.jp/service/login/password">開啟 DMM 登入視窗</button>
+          </div>
+          <div class="input-group">
+            <input type="url" id="customLoginUrl" placeholder="輸入自訂網站登入網址（https://...）" />
+            <button id="openCustomLoginBtn" class="btn btn-secondary">開啟視窗</button>
+          </div>
+          <div id="loginStatusMsg" class="status-msg"></div>
+        </div>
+
+        <div class="card">
+          <h2>手動匯入 Cookie（備用）</h2>
+          <p class="desc">若網站已於其他瀏覽器登入，可直接貼上該網域的 Cookie 字串。</p>
+          <div class="form-group">
+            <label>網域名稱</label>
+            <input type="text" id="cookieDomainInput" placeholder="例如：pixiv.net 或 dmm.co.jp" />
+          </div>
+          <div class="form-group">
+            <label>Cookie 字串</label>
+            <textarea id="cookieValueInput" rows="3" placeholder="key1=value1; key2=value2"></textarea>
+          </div>
+          <button id="saveCookieBtn" class="btn btn-primary">儲存 Cookie</button>
+          <div id="cookieList" class="cookie-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: HISTORY -->
+    <section id="tab-history" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>下載歷史紀錄</h2>
+          <button id="clearHistoryBtn" class="btn btn-ghost btn-sm">清空紀錄</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <p class="empty-hint">尚無下載紀錄。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: SETTINGS & BACKUP -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <h2>下載與解析設定</h2>
+          <div class="form-group">
+            <label>輸出資料夾路徑</label>
+            <div class="input-group">
+              <input type="text" id="settingOutputDir" />
+              <button id="pickFolderBtn" class="btn btn-secondary">瀏覽...</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>預設輸出模式</label>
+              <select id="settingOutputMode">
+                <option value="folder">儲存至資料夾</option>
+                <option value="pdf">合併為單一 PDF</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>最大自動翻頁數</label>
+              <input type="number" id="settingMaxPages" min="1" max="200" />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label>翻頁請求間隔（秒）</label>
+              <input type="number" id="settingDelaySec" min="0" max="30" step="0.5" />
+            </div>
+            <div class="form-group">
+              <label>小圖過濾門檻（寬 / 高 px）</label>
+              <div class="input-group">
+                <input type="number" id="settingMinW" min="0" placeholder="寬" />
+                <input type="number" id="settingMinH" min="0" placeholder="高" />
+              </div>
+            </div>
+          </div>
+          <label class="checkbox-label">
+            <input type="checkbox" id="settingCreateSubfolder" />
+            <span>每條連結自動建立獨立子資料夾</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="settingDeleteTempPdf" />
+            <span>合併 PDF 後自動刪除暫存圖片</span>
+          </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="settingSkipPreview" />
+            <span>批次任務預設免預覽直接下載</span>
+          </label>
+          <div class="actions-row">
+            <button id="saveSettingsBtn" class="btn btn-primary">儲存設定</button>
+            <span id="settingsStatus" class="status-msg"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>本機 JSON 備份與還原</h2>
+          <p class="desc">匯出設定與下載歷史為 `.json` 檔案。預設不包含敏感 Cookie，可自行勾選。</p>
+          <label class="checkbox-label">
+            <input type="checkbox" id="exportIncludeCookies" />
+            <span>匯出時包含手動匯入之 Cookie（請妥善保管）</span>
+          </label>
+          <div class="actions-row">
+            <button id="exportBackupBtn" class="btn btn-primary">匯出備份 (.json)</button>
+            <label class="btn btn-secondary file-btn">
+              匯入備份 (.json)
+              <input type="file" id="importBackupInput" accept=".json" hidden />
+            </label>
+          </div>
+          <div id="backupStatus" class="status-msg"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
